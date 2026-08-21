@@ -4,7 +4,7 @@
   <description>Cascadia PLM integration for FreeCAD: link documents to PLM items, check out / check in through the vault, sync properties, guided ECO flow.</description>
   <version>0.1.0</version>
   <date>2026-08-21</date>
-  <maintainer email="kaitane.kircher@gmail.com">Cascadia</maintainer>
+  <maintainer email="kai@cascadiaplm.com">Cascadia</maintainer>
   <license file="LICENSE">AGPL-3.0-or-later</license>
   <url type="repository" branch="main">https://github.com/Cascadia-PLM/FreeCAD-Connector</url>
   <icon>resources/icons/cascadia.svg</icon>
