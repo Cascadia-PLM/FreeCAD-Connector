@@ -1,0 +1,198 @@
+"""Document plumbing: active doc, paths, save/reload/open/import/close.
+
+FreeCAD reads a .FCStd fully at load and does not keep the file open, so
+(unlike SolidWorks) the local file can be replaced while the document is
+loaded; ``reload`` then pulls the new bytes in via ``Document.restore()``.
+"""
+from __future__ import annotations
+
+import os
+from typing import List, Optional
+
+import FreeCAD as App
+
+try:  # GUI is optional (FreeCADCmd / tests)
+    import FreeCADGui as Gui
+except Exception:  # noqa: BLE001
+    Gui = None  # type: ignore[assignment]
+
+ASSEMBLY_TYPE_IDS = ("Assembly::AssemblyObject",)
+
+
+def gui_up() -> bool:
+    return bool(getattr(App, "GuiUp", False)) and Gui is not None
+
+
+def active_document():
+    try:
+        if gui_up() and Gui.ActiveDocument is not None:
+            return Gui.ActiveDocument.Document
+        return App.ActiveDocument
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def doc_path(doc) -> str:
+    try:
+        return doc.FileName or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def is_saved(doc) -> bool:
+    return bool(doc_path(doc))
+
+
+def is_assembly(doc) -> bool:
+    try:
+        return any(o.TypeId in ASSEMBLY_TYPE_IDS for o in doc.Objects)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def document_type_name(doc) -> str:
+    return "Assembly" if is_assembly(doc) else "Part"
+
+
+def is_modified(doc) -> bool:
+    """Save-dirty flag (GUI document knows it; headless falls back to touched)."""
+    try:
+        if gui_up():
+            gdoc = Gui.getDocument(doc.Name)
+            if gdoc is not None:
+                return bool(gdoc.Modified)
+        return bool(doc.isTouched())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def save(doc) -> bool:
+    """Save in place (document must have a FileName). Returns True on success."""
+    if not doc_path(doc):
+        return False
+    try:
+        doc.save()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def save_as(doc, path: str) -> bool:
+    try:
+        doc.saveAs(path)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def reload(doc) -> bool:
+    """Re-read the document from disk (FreeCAD's Revert)."""
+    try:
+        doc.restore()
+        if gui_up():
+            try:
+                Gui.getDocument(doc.Name).ActiveView.fitAll()  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def close(doc) -> None:
+    try:
+        App.closeDocument(doc.Name)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def open_document(path: str):
+    """Open a .FCStd. Returns the document (or None)."""
+    try:
+        doc = App.openDocument(path)
+    except Exception:  # noqa: BLE001
+        return None
+    _activate(doc)
+    return doc
+
+
+def import_file(path: str):
+    """Bring interchange geometry (STEP/IGES/BREP/STL/GLB/...) into a NEW document.
+
+    Uses FreeCAD's registered importer for the extension; the new document is
+    named after the file. Returns the document (or None).
+    """
+    before = set(App.listDocuments().keys())
+    try:
+        App.loadFile(path)
+    except Exception:  # noqa: BLE001
+        return None
+    after = set(App.listDocuments().keys())
+    new_names = [n for n in after - before]
+    doc = App.getDocument(new_names[0]) if new_names else App.ActiveDocument
+    if doc is not None:
+        try:
+            doc.recompute()
+        except Exception:  # noqa: BLE001
+            pass
+        _activate(doc)
+    return doc
+
+
+def _activate(doc) -> None:
+    try:
+        App.setActiveDocument(doc.Name)
+        if gui_up():
+            Gui.ActiveDocument = Gui.getDocument(doc.Name)
+            try:
+                Gui.SendMsgToActiveView("ViewFit")
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def find_document_by_path(path: str):
+    """An already-open document whose FileName matches (case-insensitive)."""
+    target = os.path.normcase(os.path.abspath(path))
+    for doc in App.listDocuments().values():
+        if doc_path(doc) and os.path.normcase(os.path.abspath(doc.FileName)) == target:
+            return doc
+    return None
+
+
+def top_level_shape_objects(doc) -> List:
+    """Objects that contribute geometry to the document as a whole: shape-bearing
+    objects no other shape-bearing object consumes (Body over its features,
+    a Cut over its Base/Tool, a Link over nothing). Good enough for mass and
+    STEP export without needing GUI visibility."""
+    try:
+        objects = list(doc.Objects)
+    except Exception:  # noqa: BLE001
+        return []
+    candidates = []
+    for o in objects:
+        if o.TypeId.startswith(("App::Origin", "App::Plane", "App::Line", "Sketcher::", "Spreadsheet::",
+                                "App::DocumentObjectGroup", "TechDraw::")):
+            continue
+        shape = getattr(o, "Shape", None)
+        if shape is None:
+            continue
+        try:
+            if shape.isNull():
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        candidates.append(o)
+    tops = []
+    for o in candidates:
+        consumed = False
+        for parent in o.InList:
+            if getattr(parent, "Shape", None) is not None and parent in candidates:
+                consumed = True
+                break
+            if parent.TypeId in ASSEMBLY_TYPE_IDS:
+                consumed = False  # the assembly container itself is not a consumer for our purposes
+        if not consumed:
+            tops.append(o)
+    return tops
