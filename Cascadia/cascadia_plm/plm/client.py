@@ -39,6 +39,7 @@ from .models import (
     CascadiaItem,
     CheckoutResponse,
     ConvertResponse,
+    CreateChangeOrderRequest,
     CreateItemRequest,
     Design,
     DesignStatusResponse,
@@ -177,6 +178,27 @@ class CascadiaApiClient:
         return self._extract_list(self._get(f"/api/v1/change-orders/editable?designId={_q(design_id)}", ct),
                                   CascadiaItem, "changeOrders", "items")
 
+    def create_change_order(self, request: CreateChangeOrderRequest,
+                            ct: CancellationToken = NONE) -> CascadiaItem:
+        """Create a change order. This endpoint - never POST /api/v1/items,
+        which refuses itemType "ChangeOrder" (see CreateChangeOrderRequest for
+        why designIds is the whole point of the route).
+
+        Returns the ECO under "changeOrder", not "item". The designs are linked
+        and their ECO branches created before this returns, and the approval
+        workflow auto-starts when changeType is one of the known ones - a
+        workflow that fails to start is logged server-side and does NOT undo
+        the change order.
+        """
+        if not request.design_ids:
+            raise CascadiaApiError(400, "VALIDATION_FAILED",
+                                   "A change order must be created against at least one design")
+        data = self._post("/api/v1/change-orders", request.to_dict(), ct)
+        item = self._item_from(data, "changeOrder", "item")
+        if item is None:
+            raise CascadiaApiError(200, "EMPTY_RESPONSE", "Create change order returned no item")
+        return item
+
     def get_workspaces(self, ct: CancellationToken = NONE) -> List[Workspace]:
         return self._extract_list(self._get("/api/v1/workspaces", ct), Workspace, "workspaces")
 
@@ -257,9 +279,16 @@ class CascadiaApiClient:
     def create_item(self, request: CreateItemRequest, ct: CancellationToken = NONE) -> CascadiaItem:
         """Create an item. Include branch_id to create on a branch (no
         reservation is granted - check out afterwards if the user keeps
-        editing). ChangeOrder creation must NOT pass branch_id or the approval
-        workflow will not auto-start.
+        editing).
+
+        NOT for change orders: this route rejects itemType "ChangeOrder" with
+        400 VALIDATION_FAILED and points at create_change_order. The guard
+        below only says so one round-trip earlier.
         """
+        if request.item_type == "ChangeOrder":
+            raise CascadiaApiError(400, "VALIDATION_FAILED",
+                                   "Change orders are created with create_change_order() "
+                                   "(POST /api/v1/change-orders), which takes the designs they affect")
         data = self._post("/api/v1/items", request.to_dict(), ct)
         item = self._item_from(data)
         if item is None:
@@ -284,11 +313,14 @@ class CascadiaApiClient:
         return item
 
     @staticmethod
-    def _item_from(data: Any) -> Optional[CascadiaItem]:
+    def _item_from(data: Any, *keys: str) -> Optional[CascadiaItem]:
+        """Unwrap an item from its envelope key ("item", or "changeOrder" on
+        the change-order routes), falling back to a bare item payload."""
         if not isinstance(data, dict):
             return None
-        if isinstance(data.get("item"), dict):
-            return CascadiaItem.from_dict(data["item"])
+        for key in keys or ("item",):
+            if isinstance(data.get(key), dict):
+                return CascadiaItem.from_dict(data[key])
         item = CascadiaItem.from_dict(data)
         return item if item and item.id else None
 

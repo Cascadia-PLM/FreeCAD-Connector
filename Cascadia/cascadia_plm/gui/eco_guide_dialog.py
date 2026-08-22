@@ -11,7 +11,7 @@ from typing import List, Optional
 
 from ..plm.client import CascadiaApiClient
 from ..plm.logger import Logger
-from ..plm.models import CreateItemRequest
+from ..plm.models import CreateChangeOrderRequest
 from .async_task import run_in_background
 from .new_eco_dialog import NewEcoDialog
 from .qt import QtCore, QtWidgets, main_window
@@ -118,9 +118,11 @@ class EcoGuideDialog(QtWidgets.QDialog):
         self._new_eco.setEnabled(False)
 
         def work():
-            return self._api.create_item(CreateItemRequest(
-                item_type="ChangeOrder", name=title, change_type=eco_type, description=desc or None,
-                reason_for_change=desc or None, design_id=self._design_id))
+            # POST /change-orders, not /items: the ECO is created against the
+            # designs it affects (the items route refuses ChangeOrder).
+            return self._api.create_change_order(CreateChangeOrderRequest(
+                design_ids=[self._design_id], name=title, change_type=eco_type,
+                description=desc or None, reason_for_change=desc or None))
 
         def done(eco, error):
             if error is not None:

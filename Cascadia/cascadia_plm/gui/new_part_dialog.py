@@ -10,7 +10,7 @@ from typing import List, Optional
 from ..plm.client import CascadiaApiClient
 from ..plm.context_catalog import BranchChoice, ContextCatalog, DesignEntry
 from ..plm.logger import Logger
-from ..plm.models import CreateItemRequest
+from ..plm.models import CreateChangeOrderRequest
 from .async_task import run_in_background
 from .new_eco_dialog import NewEcoDialog
 from .qt import QtWidgets, main_window
@@ -203,10 +203,12 @@ class NewPartDialog(QtWidgets.QDialog):
         self._new_eco.setEnabled(False)
 
         def work():
-            # No branchId on creation: the approval workflow only auto-starts on the plain create path.
-            return self._api.create_item(CreateItemRequest(
-                item_type="ChangeOrder", name=title, change_type=eco_type,
-                description=desc or None, reason_for_change=desc or None, design_id=design.id))
+            # POST /change-orders, not /items: an ECO is created against the
+            # designs it affects, and the items route refuses ChangeOrder.
+            # No branchId either - the ECO branch comes with the design link.
+            return self._api.create_change_order(CreateChangeOrderRequest(
+                design_ids=[design.id], name=title, change_type=eco_type,
+                description=desc or None, reason_for_change=desc or None))
 
         def done(eco, error):
             self._new_eco.setEnabled(True)
