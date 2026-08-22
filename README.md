@@ -4,8 +4,7 @@ Repository: https://github.com/Cascadia-PLM/FreeCAD-Connector
 
 Cascadia PLM integration for **FreeCAD 1.x** (verified on 1.1.3 / Python 3.11 /
 PySide6). One "Cascadia PLM" workbench: a toolbar + menu of commands and Qt
-dialogs for everything richer — the same functionality and protocol as the
-SolidWorks add-in (`../SolidWorksPlugin`), ported to Python.
+dialogs for everything richer
 
 ## Commands (workbench toolbar "Cascadia …")
 
@@ -55,12 +54,6 @@ Cascadia: TDJ-25 · ECO-000521 · TDJ-25-P-10003-TUBE (in work) · Draft · chec
   any Meta key; Mass from volume × material density, Material from
   `ShapeMaterial`) ↔ Cascadia fields via an editable mapping. Revision/State
   only ever flow PLM → FreeCAD.
-
-> **Server prerequisite**: `server-patches/0001-allow-fcstd-uploads.patch` —
-> the vault's upload allowlist must include `.fcstd`, otherwise New Part /
-> Check In fail with `415 FILE_TYPE_NOT_ALLOWED` (merged to cascadia-private
-> main in PR #102 on 2026-08-21; see `server-patches/README.md`). The SolidWorks add-in's API-key auth patch is
-> already merged upstream.
 
 ## Install (dev)
 
