@@ -1,7 +1,5 @@
 # Cascadia PLM Workbench for FreeCAD
 
-Repository: https://github.com/Cascadia-PLM/FreeCAD-Connector
-
 Cascadia PLM integration for **FreeCAD 1.x** (verified on 1.1.3 / Python 3.11 /
 PySide6). One "Cascadia PLM" workbench: a toolbar + menu of commands and Qt
 dialogs for everything richer
