@@ -363,6 +363,21 @@ class Workspace:
 # --------------------------------------------------------------------------
 
 
+# The revision a create sends for an item that has never been released.
+# RevisionService.isWorkingRevision() reads "-" (like "DRAFT", "" and the
+# branch placeholder "-<branchId8>") as *unreleased*, and getNextRevision()
+# mints "A" from it, so the first ECO release publishes A. Sending "A" on the
+# create instead made that first release publish B while the never-released
+# siblings still read "A" (Cascadia-Proprietary#109). Every programmatic
+# create in the app (design clone, materialize, usage, import) writes "-".
+WORKING_REVISION = "-"
+
+
+def is_working_revision(revision: Optional[str]) -> bool:
+    """Mirror of the server's ``RevisionService.isWorkingRevision``."""
+    return not revision or revision == "DRAFT" or revision.startswith("-")
+
+
 @dataclass
 class CascadiaItem:
     id: str = ""
@@ -421,9 +436,8 @@ class CascadiaItem:
 
     @property
     def has_working_revision(self) -> bool:
-        """Working revisions ("-xxxxxxxx", "DRAFT", empty) are placeholders, never shown raw."""
-        r = self.revision
-        return not r or r == "DRAFT" or r.startswith("-")
+        """Working revisions ("-", "-xxxxxxxx", "DRAFT", empty) are placeholders, never shown raw."""
+        return is_working_revision(self.revision)
 
     def display_revision(self, eco_number: Optional[str] = None) -> str:
         if self.has_working_revision:
@@ -610,9 +624,10 @@ class WhereUsedResponse:
 class CreateItemRequest:
     item_type: str = "Part"
     name: str = ""
-    # Required by every create schema. "A" is the conventional initial revision
-    # (the ECO merge recomputes on release).
-    revision: str = "A"
+    # Required by every create schema (z.string().min(1)), so the client cannot
+    # leave it to the server - and an item is born unreleased. See
+    # WORKING_REVISION; CreateChangeOrderRequest is the one that sends "A".
+    revision: str = WORKING_REVISION
     item_number: Optional[str] = None
     design_id: Optional[str] = None
     branch_id: Optional[str] = None
@@ -657,7 +672,10 @@ class CreateChangeOrderRequest:
     design_ids: List[str] = field(default_factory=list)
     name: str = ""
     change_type: Optional[str] = None
-    # Required by every create schema, same as CreateItemRequest.
+    # Required by every create schema, same as CreateItemRequest - but "A"
+    # rather than that one's WORKING_REVISION: no merge ever revises a change
+    # order, so there is no first release to assign its "A" later, and the
+    # app's seeds and ECO form both write them this way.
     revision: str = "A"
     item_type: str = "ChangeOrder"
     item_number: Optional[str] = None

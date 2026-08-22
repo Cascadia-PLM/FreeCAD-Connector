@@ -134,7 +134,7 @@ def run() -> bool:
         ("GET", "/api/v1/change-orders"): (200, {"data": {"changeOrders": []}}),
         ("GET", "/api/v1/change-orders/editable"): (200, {"data": {"changeOrders": []}}),
         ("POST", "/api/v1/items"): (201, {"data": {"item": {"id": "i1", "masterId": "m1", "itemNumber": "PN-SMOKE-1",
-                                                           "name": "Smoke", "revision": "A", "state": "Draft",
+                                                           "name": "Smoke", "revision": "-", "state": "Draft",
                                                            "designId": "d1", "itemType": "Part"}}}),
         ("POST", "/api/v1/items/i1/files/upload"): (201, {"data": {"files": [{"id": "f1", "fileName": "SmokePart.FCStd",
                                                                               "isLatestVersion": True, "fileVersion": 1}]}}),
