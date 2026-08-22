@@ -4,7 +4,7 @@ Runs under plain Python (3.9+) or FreeCADCmd - no FreeCAD needed.
 
     python tools/api_harness.py auth      http://localhost:3001 <email> <password>
     python tools/api_harness.py smoke     http://localhost:3001 <csc_key>
-    python tools/api_harness.py roundtrip http://localhost:3001 <csc_key> [path-to-file]
+    python tools/api_harness.py roundtrip http://localhost:3001 <csc_key> [path-to-file] [--design=CODE]
     python tools/api_harness.py ecoflow   http://localhost:3001 <csc_key> <itemId>
 
 auth      login -> mint key -> logout, then validate the key (prints the key).
@@ -12,6 +12,11 @@ smoke     health, permissions, programs/designs/branches, item search.
 roundtrip create item -> upload file -> file checkin (new version) -> resolve
           via the workflow layer -> cancel. (needs the requirePermission
           server patch described in ../SolidWorksPlugin/server-patches)
+          Creates on main while the design is pre-release, on a workspace
+          branch once it is protected. --design picks the design by code or id
+          (default: the first non-Library one); branch work needs membership of
+          that design's program, so use --design=STD-LIB (no program) if the
+          server answers 403 PERMISSION_DENIED.
 ecoflow   Released item -> ECO (created) -> one-call ECO checkout -> commit
           -> release reservation.
 """
@@ -20,6 +25,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from typing import Optional, Tuple
 
 # Windows consoles often default to cp1252; keep the check marks from killing the run.
 try:
@@ -116,11 +122,52 @@ def _workflows(api: CascadiaApiClient):
     return PdmWorkflows(api, cfgm, files, logger), files, data_dir
 
 
-def cmd_roundtrip(base: str, key: str, file_path: str = "") -> int:
+HARNESS_WORKSPACE = "freecad-harness"  # branch "workspace/freecad-harness", reused across runs
+
+
+def _edit_branch(api: CascadiaApiClient, design_id: str) -> Tuple[Optional[str], str]:
+    """Where this design's edits may go: None (main) while it is still
+    pre-release, otherwise a branch - main rejects creates once the design has
+    released items (403 BRANCH_PROTECTED).
+
+    Headless stand-in for the guided ECO dialog's "use a workspace branch"
+    option: a brand-new part on someone's open ECO branch would add scope to
+    their change order, and the ECO path has its own command (`ecoflow`). The
+    workspace is reused across runs - re-creating one by name is a 400.
+    """
+    if api.get_design_status(design_id).can_edit_main_directly:
+        return None, "main"
+
+    me = api.get_permissions().user
+    my_id = me.id if me else None
+    mine = next((b for b in api.get_branches(design_id)
+                 if b.branch_type == "workspace" and not b.is_archived and not b.is_locked
+                 and b.name.rsplit("/", 1)[-1] == HARNESS_WORKSPACE
+                 and (not b.owner_id or not my_id or b.owner_id == my_id)), None)
+    if mine is not None:
+        return mine.id, mine.name
+
+    ws = api.create_workspace(design_id, HARNESS_WORKSPACE)
+    name = ws.branch_name or f"workspace/{HARNESS_WORKSPACE}"
+    branch_id = ws.branch_id
+    if not branch_id:  # the create response carries the branch NAME; resolve it to the id
+        branch_id = next((b.id for b in api.get_branches(design_id) if b.name == name), None)
+    if not branch_id:
+        raise CascadiaApiError(200, "EMPTY_RESPONSE", f"Workspace {name} created but its branch id did not resolve")
+    return branch_id, name
+
+
+def cmd_roundtrip(base: str, key: str, file_path: str = "", design_ref: str = "") -> int:
     api = CascadiaApiClient(base)
     api.set_api_key(key)
     designs = api.get_designs()
-    design = next((d for d in designs if d.design_type != "Library"), designs[0] if designs else None)
+    if design_ref:
+        design = next((d for d in designs if design_ref in (d.id, d.code, d.name)), None)
+        if design is None:
+            _fail(f"no design {design_ref!r} (have: {', '.join(d.code or d.name for d in designs)})")
+            return 1
+    else:
+        design = next((d for d in designs if d.design_type != "Library"), designs[0] if designs else None)
     if design is None:
         _fail("no designs")
         return 1
@@ -132,12 +179,30 @@ def cmd_roundtrip(base: str, key: str, file_path: str = "") -> int:
         file_path = os.path.join(data_dir, "harness-part.FCStd")
         with open(file_path, "wb") as f:
             f.write(b"PK\x05\x06" + b"\x00" * 18)  # empty zip = minimal FCStd-shaped file
-    status = api.get_design_status(design.id)
-    branch_id = None if status.can_edit_main_directly else None
-    created = api.create_item(CreateItemRequest(item_type="Part", name="FreeCAD harness part", design_id=design.id,
-                                                branch_id=branch_id, part_type="Manufacture"))
+    branch_id, branch_name = _edit_branch(api, design.id)
+    _ok(f"editing on {branch_name}" + ("" if branch_id is None else " (main is protected)"))
+    try:
+        created = api.create_item(CreateItemRequest(
+            item_type="Part", name="FreeCAD harness part", design_id=design.id, branch_id=branch_id,
+            part_type="Manufacture", commit_message="FreeCAD harness roundtrip" if branch_id else None))
+    except CascadiaApiError as ex:
+        _fail(f"create on {branch_name}: {ex.status} {ex.code}: {ex.message}")
+        if ex.status == 403:
+            _fail(f"branch work needs membership of {ctx.design_code}'s program "
+                  f"- retry with --design=STD-LIB (no program)")
+        return 1
     _ok(f"created {created.item_number} ({created.id})")
-    up = api.upload_files(created.id, branch_id, [UploadSpec(file_path, "harness upload")])
+
+    # A create with branchId grants no reservation and this flow keeps editing,
+    # so take one; the reservation names the working-copy row to use from here
+    # on (section 2.5 invariant 1).
+    item_id = created.id
+    if branch_id:
+        co = api.checkout_item(created.id, branch_id)
+        item_id = (co.branch_item.current_item_id if co.branch_item else None) or created.id
+        _ok(f"reserved working copy {item_id}" + (" (new row)" if item_id != created.id else ""))
+
+    up = api.upload_files(item_id, branch_id, [UploadSpec(file_path, "harness upload")])
     f0 = up.files[0]
     _ok(f"uploaded {f0.display_name} v{f0.file_version} id={f0.id}")
     api.file_checkout(f0.id)
@@ -147,11 +212,14 @@ def cmd_roundtrip(base: str, key: str, file_path: str = "") -> int:
     nv = ci.effective_new_version
     _ok(f"file checkin -> new fileId {nv.id if nv else None} v{nv.file_version if nv else '?'} "
         f"(changed={nv.id != f0.id if nv else '?'})")
-    link = DocumentLink(item_id=created.id, master_id=created.master_id, item_number=created.item_number,
-                        design_id=design.id)
+    link = DocumentLink(item_id=item_id, master_id=created.master_id, item_number=created.item_number,
+                        design_id=design.id, branch_id=branch_id)
     resolved = wf.resolve(link, file_path)
     _ok(f"resolved: {resolved.item.item_number if resolved.item else None}, files={len(resolved.files)}, "
         f"native={resolved.native_file.display_name if resolved.native_file else None}")
+    if branch_id:  # both locks are independent: the reservation above and any file lock left behind
+        wf.cancel_checkout(link, file_path, restore_server_copy=False)
+        _ok("cancelled: reservation + file lock released")
     return 0
 
 
@@ -188,6 +256,8 @@ def cmd_ecoflow(base: str, key: str, item_id: str) -> int:
 
 
 def main(argv) -> int:
+    design_ref = next((a.split("=", 1)[1] for a in argv if a.startswith("--design=")), "")
+    argv = [a for a in argv if not a.startswith("--design=")]
     if len(argv) < 3:
         print(__doc__)
         return 2
@@ -198,7 +268,7 @@ def main(argv) -> int:
         if cmd == "smoke" and len(argv) >= 4:
             return cmd_smoke(base, argv[3])
         if cmd == "roundtrip" and len(argv) >= 4:
-            return cmd_roundtrip(base, argv[3], argv[4] if len(argv) > 4 else "")
+            return cmd_roundtrip(base, argv[3], argv[4] if len(argv) > 4 else "", design_ref)
         if cmd == "ecoflow" and len(argv) >= 5:
             return cmd_ecoflow(base, argv[3], argv[4])
     except CascadiaApiError as ex:
