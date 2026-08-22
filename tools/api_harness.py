@@ -35,7 +35,11 @@ from cascadia_plm.plm.config_manager import ConfigManager  # noqa: E402
 from cascadia_plm.plm.document_link import DocumentLink  # noqa: E402
 from cascadia_plm.plm.file_manager import FileManager  # noqa: E402
 from cascadia_plm.plm.logger import Logger  # noqa: E402
-from cascadia_plm.plm.models import CascadiaApiError, CreateItemRequest  # noqa: E402
+from cascadia_plm.plm.models import (  # noqa: E402
+    CascadiaApiError,
+    CreateChangeOrderRequest,
+    CreateItemRequest,
+)
 from cascadia_plm.plm.pdm_workflows import CheckInOptions, PdmWorkflows  # noqa: E402
 
 
@@ -158,8 +162,13 @@ def cmd_ecoflow(base: str, key: str, item_id: str) -> int:
     _ok(f"item {item.item_number} rev {item.revision} state {item.state} design {item.design_id}")
     ec = api.get_edit_context(item.id)
     _ok(f"edit-context: mainProtected={ec.is_main_protected} checkedOutBy={ec.checked_out_by}")
-    eco = api.create_item(CreateItemRequest(item_type="ChangeOrder", name="FreeCAD harness ECO", change_type="ECO",
-                                            design_id=item.design_id, reason_for_change="harness"))
+    if not item.design_id:
+        _fail("item has no designId - a change order is created against the designs it affects")
+        return 1
+    # POST /change-orders (the items route refuses ChangeOrder): designIds, not designId.
+    eco = api.create_change_order(CreateChangeOrderRequest(design_ids=[item.design_id],
+                                                           name="FreeCAD harness ECO", change_type="ECO",
+                                                           reason_for_change="harness"))
     _ok(f"created {eco.item_number}")
     co = api.eco_checkout(eco.id, item.id)
     working = co.branch_item.current_item_id if co.branch_item else None

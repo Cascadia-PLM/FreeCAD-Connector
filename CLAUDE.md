@@ -65,6 +65,15 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
 - File checkin returns a **new fileId every version**. Every create schema
   requires `revision` ("A"). `GET /files/{id}/lock-status` is FLAT, and
   superseded version rows read as locked forever — only judge the latest row.
+- Change orders are created by **`POST /change-orders`** only, with
+  `designIds: [...]` (>= 1) — `POST /items` refuses `itemType: "ChangeOrder"`
+  with 400 `VALIDATION_FAILED`, and a `designId` sent alongside `designIds` is
+  dropped, never promoted. The designs are what place an ECO inside a program,
+  so a design-less one is gated by nothing; the link (and each design's ECO
+  branch) is part of the create, and the approval workflow auto-starts from
+  `changeType`. Client side that is `client.create_change_order` /
+  `CreateChangeOrderRequest` — `create_item` raises rather than spend the
+  round-trip.
 - `PUT /items/{id}?branchId=` (the versioned commit) additionally requires
   **program membership** for the design's program (`ProgramService.canUserAccess`)
   — even Administrators get 403 `PERMISSION_DENIED` on designs in programs they

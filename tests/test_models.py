@@ -3,6 +3,7 @@ from decimal import Decimal
 from cascadia_plm.plm.models import (
     CascadiaApiError,
     CascadiaItem,
+    CreateChangeOrderRequest,
     CreateItemRequest,
     DesignStatusResponse,
     FileCheckinResponse,
@@ -70,6 +71,15 @@ def test_create_item_request_skips_none_and_keeps_revision():
     d = req.to_dict()
     assert d == {"itemType": "Part", "name": "X", "revision": "A", "designId": "d", "weight": "1.5", "weightUnit": "kg"}
     assert "branchId" not in d
+
+
+def test_create_change_order_request_sends_design_ids_never_design_id():
+    d = CreateChangeOrderRequest(design_ids=["d-1", "d-2"], name="Fix bracket", change_type="ECO",
+                                 reason_for_change="cracks").to_dict()
+    assert d == {"designIds": ["d-1", "d-2"], "itemType": "ChangeOrder", "name": "Fix bracket", "revision": "A",
+                 "changeType": "ECO", "reasonForChange": "cracks"}
+    # designId is dropped server-side; sending one would only look like it worked.
+    assert "designId" not in d and "branchId" not in d
 
 
 def test_job_terminal_and_error():

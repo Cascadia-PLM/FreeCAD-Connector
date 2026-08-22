@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from cascadia_plm.plm.client import CascadiaApiClient, UploadSpec
-from cascadia_plm.plm.models import CascadiaApiError, CreateItemRequest
+from cascadia_plm.plm.models import CascadiaApiError, CreateChangeOrderRequest, CreateItemRequest
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -264,3 +264,30 @@ def test_eco_checkout_and_primary_model(server):
     co = api.eco_checkout("eco1", "row1")
     assert co.branch_item.current_item_id == "wc" and co.branch.id == "b-eco"
     api.set_item_primary_model("wc", "f9")
+
+
+def test_create_change_order_posts_to_change_orders_and_unwraps_change_order(server):
+    @route("POST", r"/api/v1/change-orders")
+    def _create(h, body):
+        assert json.loads(body) == {"designIds": ["d-1"], "itemType": "ChangeOrder", "name": "Fix bracket",
+                                    "revision": "A", "changeType": "ECO", "reasonForChange": "cracks"}
+        return 201, {"data": {"changeOrder": {"id": "eco-1", "itemNumber": "ECO-000302", "name": "Fix bracket",
+                                              "itemType": "ChangeOrder", "state": "Draft", "changeType": "ECO"}}}, None
+
+    api = CascadiaApiClient(server)
+    eco = api.create_change_order(CreateChangeOrderRequest(design_ids=["d-1"], name="Fix bracket",
+                                                           change_type="ECO", reason_for_change="cracks"))
+    assert eco.id == "eco-1" and eco.item_number == "ECO-000302" and eco.change_type == "ECO"
+    assert Stub.requests[-1][1] == "/api/v1/change-orders"
+
+
+def test_change_order_never_goes_through_the_items_route(server):
+    """POST /items answers 400 for itemType ChangeOrder - don't spend the round-trip."""
+    api = CascadiaApiClient(server)
+    with pytest.raises(CascadiaApiError) as ei:
+        api.create_item(CreateItemRequest(item_type="ChangeOrder", name="Fix bracket"))
+    assert ei.value.status == 400 and "create_change_order" in ei.value.message
+    assert not Stub.requests
+    with pytest.raises(CascadiaApiError) as ei2:
+        api.create_change_order(CreateChangeOrderRequest(name="No designs"))
+    assert ei2.value.status == 400 and not Stub.requests

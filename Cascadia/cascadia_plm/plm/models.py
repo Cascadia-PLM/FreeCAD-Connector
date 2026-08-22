@@ -626,10 +626,6 @@ class CreateItemRequest:
     cost: Optional[str] = None
     cost_currency: Optional[str] = None
     attributes: Optional[Dict[str, Any]] = None
-    # ChangeOrder creation
-    change_type: Optional[str] = None
-    reason_for_change: Optional[str] = None
-    priority: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         pairs = [
@@ -638,8 +634,44 @@ class CreateItemRequest:
             ("commitMessage", self.commit_message), ("description", self.description),
             ("partType", self.part_type), ("material", self.material), ("weight", self.weight),
             ("weightUnit", self.weight_unit), ("cost", self.cost), ("costCurrency", self.cost_currency),
-            ("attributes", self.attributes), ("changeType", self.change_type),
-            ("reasonForChange", self.reason_for_change), ("priority", self.priority),
+            ("attributes", self.attributes),
+        ]
+        return {k: v for k, v in pairs if v is not None}
+
+
+@dataclass
+class CreateChangeOrderRequest:
+    """Body for POST /api/v1/change-orders - the ONLY door to a new ECO.
+
+    `POST /api/v1/items` refuses itemType "ChangeOrder" outright (400
+    VALIDATION_FAILED, "Create change orders via POST /api/v1/change-orders"):
+    an ECO is defined by the designs it affects, and a design-less one sits
+    outside every program, so nothing gates who may see it. Hence `designIds`
+    - plural, at least one, and NOT `designId`, which the server drops rather
+    than promotes (items.designId stays NULL on change orders precisely so no
+    design reads as the primary one).
+
+    No branchId: an ECO branch is created per design as part of the link, and
+    the approval workflow auto-starts from `changeType`.
+    """
+    design_ids: List[str] = field(default_factory=list)
+    name: str = ""
+    change_type: Optional[str] = None
+    # Required by every create schema, same as CreateItemRequest.
+    revision: str = "A"
+    item_type: str = "ChangeOrder"
+    item_number: Optional[str] = None
+    description: Optional[str] = None
+    reason_for_change: Optional[str] = None
+    priority: Optional[str] = None
+    attributes: Optional[Dict[str, Any]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        pairs = [
+            ("designIds", list(self.design_ids)), ("itemType", self.item_type), ("name", self.name),
+            ("revision", self.revision), ("itemNumber", self.item_number), ("changeType", self.change_type),
+            ("description", self.description), ("reasonForChange", self.reason_for_change),
+            ("priority", self.priority), ("attributes", self.attributes),
         ]
         return {k: v for k, v in pairs if v is not None}
 
