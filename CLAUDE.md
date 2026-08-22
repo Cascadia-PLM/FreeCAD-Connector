@@ -63,8 +63,15 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
 - After branch checkout/create, address `branchItem.currentItemId` everywhere;
   refresh from every PUT response. Item reservation and file lock are independent.
 - File checkin returns a **new fileId every version**. Every create schema
-  requires `revision` ("A"). `GET /files/{id}/lock-status` is FLAT, and
-  superseded version rows read as locked forever — only judge the latest row.
+  requires `revision` (min length 1), so the client must send one. Items get
+  `"-"`, the app's own unreleased marker — `RevisionService.isWorkingRevision`
+  reads it (with `"DRAFT"`, `""` and the branch placeholder `-<branchId8>`) as
+  *not yet released*, so the first ECO release assigns "A". Sending "A" made
+  that release publish "B" (Cascadia-Proprietary#109). Change orders are the
+  exception and stay at `"A"`: no merge ever revises one, and the app's seeds
+  and ECO form both write them that way.
+  `GET /files/{id}/lock-status` is FLAT, and superseded version rows read as
+  locked forever — only judge the latest row.
 - Change orders are created by **`POST /change-orders`** only, with
   `designIds: [...]` (>= 1) — `POST /items` refuses `itemType: "ChangeOrder"`
   with 400 `VALIDATION_FAILED`, and a `designId` sent alongside `designIds` is

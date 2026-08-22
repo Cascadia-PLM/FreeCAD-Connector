@@ -12,6 +12,7 @@ from cascadia_plm.plm.models import (
     JobStatus,
     VaultFile,
     dec_str,
+    is_working_revision,
 )
 
 
@@ -30,7 +31,7 @@ def test_item_parses_camel_case_and_keeps_extra():
 
 
 def test_working_revisions_are_never_shown_raw():
-    for rev in (None, "", "DRAFT", "-a1b2c3d4"):
+    for rev in (None, "", "-", "DRAFT", "-a1b2c3d4"):
         item = CascadiaItem.from_dict({"id": "x", "revision": rev})
         assert item.has_working_revision
         assert item.display_revision() == "(in work)"
@@ -66,10 +67,10 @@ def test_lock_status_flat_shape_and_locked_by_name():
     assert FileLockStatus.from_dict({"isLocked": False, "lockedBy": "bob"}).locked_by_name == "bob"
 
 
-def test_create_item_request_skips_none_and_keeps_revision():
+def test_create_item_request_skips_none_and_sends_the_unreleased_marker():
     req = CreateItemRequest(name="X", design_id="d", weight="1.5", weight_unit="kg")
     d = req.to_dict()
-    assert d == {"itemType": "Part", "name": "X", "revision": "A", "designId": "d", "weight": "1.5", "weightUnit": "kg"}
+    assert d == {"itemType": "Part", "name": "X", "revision": "-", "designId": "d", "weight": "1.5", "weightUnit": "kg"}
     assert "branchId" not in d
 
 
@@ -80,6 +81,24 @@ def test_create_change_order_request_sends_design_ids_never_design_id():
                  "changeType": "ECO", "reasonForChange": "cracks"}
     # designId is dropped server-side; sending one would only look like it worked.
     assert "designId" not in d and "branchId" not in d
+
+
+def test_the_two_create_requests_disagree_on_revision_on_purpose():
+    # An item is born unreleased so its first ECO release assigns "A" rather
+    # than incrementing off a revision nothing published (issue #109). No merge
+    # ever revises a change order, so that one really does start at "A".
+    assert CreateItemRequest(name="X").to_dict()["revision"] == "-"
+    assert CreateItemRequest(item_type="Assembly", name="X").to_dict()["revision"] == "-"
+    assert CreateChangeOrderRequest(design_ids=["d"], name="E").to_dict()["revision"] == "A"
+    # An explicit revision still wins.
+    assert CreateItemRequest(name="X", revision="C").to_dict()["revision"] == "C"
+
+
+def test_is_working_revision_matches_the_server_predicate():
+    for rev in (None, "", "-", "DRAFT", "-a1b2c3d4"):
+        assert is_working_revision(rev)
+    for rev in ("A", "B", "AA", "1", "X1"):
+        assert not is_working_revision(rev)
 
 
 def test_job_terminal_and_error():

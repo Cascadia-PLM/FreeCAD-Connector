@@ -25,7 +25,8 @@ from .plm.credential_store import CredentialStore
 from .plm.document_link import DocumentLink
 from .plm.file_manager import FileManager
 from .plm.logger import Logger
-from .plm.models import CascadiaApiError, CascadiaItem, CreateItemRequest, EditContext
+from .plm.models import (CascadiaApiError, CascadiaItem, CreateItemRequest, EditContext,
+                         is_working_revision)
 from .plm.pdm_workflows import CheckInOptions, PdmWorkflows
 from .plm import property_sync as ps
 
@@ -146,7 +147,7 @@ class PlmController:
             parts.append(code)
         parts.append(self._catalog.get_branch_label(link.branch_id) or ("main" if link.branch_id is None else "branch"))
         if link.item_number:
-            rev = "in work" if (not link.revision or link.revision.startswith("-")) else f"Rev {link.revision}"
+            rev = "in work" if is_working_revision(link.revision) else f"Rev {link.revision}"
             parts.append(f"{link.item_number} ({rev})")
         if link.state:
             parts.append(link.state)
