@@ -873,6 +873,35 @@ class RelationshipCreate:
 
 
 @dataclass
+class BomLine:
+    """One BOM edge of GET /items/{id}/relationships?type=BOM.
+
+    ``target_id`` names one VERSION of the child and may be superseded; the
+    server's ``targetItem`` is the current one. Compare lines and components by
+    ``target_master_id`` only.
+    """
+
+    id: str = ""
+    target_id: str = ""
+    quantity: Optional[Decimal] = None
+    find_number: Optional[int] = None
+    reference_designator: Optional[str] = None
+    target: Optional[CascadiaItem] = None
+
+    @classmethod
+    def from_dict(cls, d: Any) -> Optional["BomLine"]:
+        if not isinstance(d, dict):
+            return None
+        return cls(id=_str(d, "id", "") or "", target_id=_str(d, "targetId", "") or "", quantity=_num(d, "quantity"),
+                   find_number=_int(d, "findNumber"), reference_designator=_str(d, "referenceDesignator"),
+                   target=CascadiaItem.from_dict(d.get("targetItem")))
+
+    @property
+    def target_master_id(self) -> str:
+        return (self.target.master_id if self.target else None) or self.target_id
+
+
+@dataclass
 class BatchRelationshipResponse:
     created: Any = None
     skipped: Any = None

@@ -50,6 +50,13 @@ class FakeApi:
         self.released_of: Dict[str, str] = {}  # working row -> released row
         self.file_bytes = b"SERVER"
         self.update_returns_new_id: Optional[str] = None
+        self.step_sources: List[Optional[str]] = []
+        self.structure_error: Optional[CascadiaApiError] = None
+
+    def put_file_structure(self, file_id, snapshot, ct=None):
+        self._c("structure", file_id, snapshot)
+        if self.structure_error:
+            raise self.structure_error
 
     def _c(self, *a):
         self.calls.append(a)
@@ -121,6 +128,7 @@ class FakeApi:
         return FileCheckinResponse(new_version=vf("NEWFILE", os.path.basename(path), version=2, hash="h2"))
 
     def upload_files(self, item_id, branch_id, specs, ct=None):
+        self.step_sources += [s.derivative_source_file_id for s in specs if s.file_path.endswith(".step")]
         self._c("upload_files", item_id, branch_id, [os.path.basename(s.file_path) for s in specs],
                 [s.is_thumbnail for s in specs])
         return FilesResponse(files=[vf("UP-" + os.path.basename(s.file_path), os.path.basename(s.file_path)) for s in specs])
@@ -346,6 +354,37 @@ def test_check_in_uploads_new_file_when_no_same_format_file_exists(env, tmp_path
     assert not any(c[0] == "file_checkin" for c in api.calls)
     assert ("set_primary", "i", "UP-PN-8.FCStd") in api.calls and r.became_primary_model
     assert not any(c[0] == "update_item" for c in api.calls)           # main + no changes -> no PUT
+
+
+@pytest.mark.parametrize("error", [None, CascadiaApiError(404, "NOT_FOUND", "server before 0.7")])
+def test_check_in_ties_structure_and_step_to_the_new_version(env, tmp_path, error):
+    api, wf, _, _ = env
+    local, step = tmp_path / "A.FCStd", tmp_path / "A.step"
+    local.write_bytes(b"bytes")
+    step.write_bytes(b"ISO")
+    api.structure_error = error
+    api.items["wc"] = CascadiaItem(id="wc", master_id="m", item_number="A", design_id="d1")
+    api.files["wc"] = [vf("oldfile", "A.FCStd")]
+    r = wf.check_in(DocumentLink(item_id="wc", design_id="d1", branch_id="eco1b", file_id="oldfile"), str(local),
+                    CheckInOptions(commit_message="m", step_file_path=str(step), structure={"schemaVersion": 2}))
+    names = [c[0] for c in api.calls]
+    assert ("structure", "NEWFILE", {"schemaVersion": 2}) in api.calls
+    assert names.index("structure") < names.index("checkin_item")  # needs the reservation
+    assert api.step_sources == ["NEWFILE"] and r.new_file_id == "NEWFILE"
+
+
+def test_push_structure_only_goes_to_the_version_the_local_file_came_from(env, tmp_path):
+    api, wf, _, fm = env
+    local = tmp_path / "A.FCStd"
+    local.write_bytes(b"bytes")
+    item = CascadiaItem(id="i", master_id="m", item_number="A", design_id="d1")
+    link = DocumentLink(item_id="i", design_id="d1")
+    fm.mark_synced(fm.get_or_create_entry(str(local)), "f1", 1, "h1")
+    api.files["i"] = [vf("f1", "A.FCStd", hash="h1")]
+    assert wf.push_structure(item, link, str(local), {})
+    api.files["i"] = [vf("f2", "A.FCStd", hash="h2", version=2)]  # someone checked in since
+    assert not wf.push_structure(item, link, str(local), {})
+    assert [c[1] for c in api.calls if c[0] == "structure"] == ["f1"]
 
 
 def test_check_in_guards_upload_size(env, tmp_path):

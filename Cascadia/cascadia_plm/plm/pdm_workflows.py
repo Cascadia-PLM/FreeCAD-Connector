@@ -48,6 +48,9 @@ class CheckInOptions:
     thumbnail_path: Optional[str] = None               # preview PNG to upload as item thumbnail
     keep_checked_out: bool = False
     mesh_quality: str = "standard"
+    # The assembly's own structure (plm/assembly.py build_structure_snapshot);
+    # stored on the new native file version. None = not an assembly.
+    structure: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -254,15 +257,7 @@ class PdmWorkflows:
         # 1. The item row. at-context takes a ROW id (any row of the lineage)
         #    and resolves the master internally - a bare masterId only resolves
         #    when it happens to equal the first row's id.
-        try:
-            result.item = self._api.get_item(link.item_id, ct)
-        except CascadiaApiError as ex:
-            if not ex.is_not_found:
-                raise
-            self._logger.warning(f"Stored item id stale for {link.item_number}; recovering")
-            result.item = self._recover_item(link, ct)
-            if result.item is not None:
-                link.item_id = result.item.id
+        result.item = self.current_item(link, ct)
 
         if result.item is None:
             return result
@@ -295,6 +290,20 @@ class PdmWorkflows:
                 except CascadiaApiError:
                     pass  # display nicety only
         return result
+
+    def current_item(self, link: DocumentLink, ct: CancellationToken = NONE) -> Optional[CascadiaItem]:
+        """The row the link names, recovering (and repairing ``link``) when
+        that row id no longer resolves."""
+        try:
+            return self._api.get_item(link.item_id, ct)
+        except CascadiaApiError as ex:
+            if not ex.is_not_found:
+                raise
+        self._logger.warning(f"Stored item id stale for {link.item_number}; recovering")
+        item = self._recover_item(link, ct)
+        if item is not None:
+            link.item_id = item.id
+        return item
 
     def _recover_item(self, link: DocumentLink, ct: CancellationToken) -> Optional[CascadiaItem]:
         """Recovery when a stored row id no longer resolves: at-context on the
@@ -511,13 +520,20 @@ class PdmWorkflows:
                 except CascadiaApiError as ex:
                     self._logger.warning(f"Could not set primary model (non-fatal): {ex}")
 
+        if options.structure and new_file_id:
+            report(progress, "Sending CAD structure…")
+            self.send_structure(new_file_id, options.structure, ct)
+
         # 2. STEP derivative -> conversion job (GLB + thumbnail for the web viewer).
         if options.step_file_path and os.path.exists(options.step_file_path):
             report(progress, "Uploading STEP for web viewer…")
             try:
                 step_upload = self._api.upload_files(
                     item_id, branch_id,
-                    [UploadSpec(options.step_file_path, "STEP derivative (auto-exported by FreeCAD add-in)")], ct)
+                    [UploadSpec(options.step_file_path, "STEP derivative (auto-exported by FreeCAD add-in)",
+                                # Only the version uploaded just now: link.file_id may be
+                                # stale, and a STEP of unsaved-to-vault work has no source.
+                                derivative_source_file_id=new_file_id if is_native_file(local_path) else None)], ct)
                 if step_upload.files:
                     convert = self._api.convert_file(step_upload.files[0].id, options.mesh_quality, ct)
                     result.convert_job_id = convert.job_id or None
@@ -579,6 +595,31 @@ class PdmWorkflows:
                                            state=final_item.state, design_id=design_id, branch_id=branch_id,
                                            file_id=new_file_id or link.file_id)
         return result
+
+    def send_structure(self, file_id: str, snapshot: Dict[str, Any], ct: CancellationToken = NONE) -> bool:
+        """Store the CAD structure on a native file version. Best-effort: the
+        file and the BOM stand without it, and servers before 0.7 lack the route."""
+        try:
+            self._api.put_file_structure(file_id, snapshot, ct)
+            return True
+        except CascadiaApiError as ex:
+            self._logger.warning(f"CAD structure not stored (non-fatal): {ex.code} {ex.message}")
+            return False
+
+    def push_structure(self, item: CascadiaItem, link: DocumentLink, local_path: str, snapshot: Dict[str, Any],
+                       ct: CancellationToken = NONE) -> bool:
+        """Outside a check-in: store the structure on the vault version the
+        local file was last synced with - and only if that is still current."""
+        entry = self._files.get_entry(local_path)
+        design_id = item.design_id or link.design_id or ""
+        context = self.ensure_design_context(design_id, ct) if design_id else DesignContext()
+        files = self.list_item_files(item.id, link.branch_id, context.main_branch_id, ct)
+        native = pick_native_file(files, os.path.basename(local_path))
+        if entry is None or native is None or not native.file_hash \
+                or native.file_hash.lower() != (entry.server_hash or "").lower():
+            self._logger.info("CAD structure not sent: the vault holds a different version of this file")
+            return False
+        return self.send_structure(native.id, snapshot, ct)
 
     def _guard_upload_size(self, path: str) -> None:
         max_mb = self._config.config.max_upload_size_mb

@@ -1,0 +1,154 @@
+"""Live Push check: real FreeCAD documents against a real server. Use a dev server - it creates data.
+
+    $env:CASCADIA_URL = "http://localhost:3001"; $env:CASCADIA_KEY = "csc_..."
+    & "C:\\Program Files\\FreeCAD 1.1\\bin\\FreeCADCmd.exe" -c "exec(open('tools/push_check.py').read())"
+
+Creates its own program and design, then drives New Part-style creates, Push on
+main, Push on a change order branch (main's BOM must not move), Check In with
+the CAD structure, and the STEP's source link. Prints PUSH CHECK OK.
+"""
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.join(os.getcwd(), "Cascadia"))
+
+import FreeCAD as App  # noqa: E402
+
+from cascadia_plm.freecad_bridge import assembly_reader, export  # noqa: E402
+from cascadia_plm.freecad_bridge.document_link_service import DocumentLinkService  # noqa: E402
+from cascadia_plm.plm.assembly import build_structure_snapshot  # noqa: E402
+from cascadia_plm.plm.bom_push import BomPush  # noqa: E402
+from cascadia_plm.plm.cancellation import NONE  # noqa: E402
+from cascadia_plm.plm.client import CascadiaApiClient  # noqa: E402
+from cascadia_plm.plm.config_manager import ConfigManager  # noqa: E402
+from cascadia_plm.plm.document_link import DocumentLink  # noqa: E402
+from cascadia_plm.plm.file_manager import FileManager  # noqa: E402
+from cascadia_plm.plm.logger import NullLogger  # noqa: E402
+from cascadia_plm.plm.models import CreateChangeOrderRequest, CreateItemRequest, RelationshipCreate  # noqa: E402
+from cascadia_plm.plm.pdm_workflows import CheckInOptions, PdmWorkflows  # noqa: E402
+
+work = tempfile.mkdtemp(prefix="cascadia-push-")
+log = NullLogger()
+api = CascadiaApiClient(os.environ["CASCADIA_URL"])
+api.set_api_key(os.environ["CASCADIA_KEY"])
+config = ConfigManager(os.path.join(work, "data"))
+config.load()
+config.config.workspace_root = os.path.join(work, "ws")
+files = FileManager(config, log)
+flows = PdmWorkflows(api, config, files, log)
+push = BomPush(api, flows, log)
+links = DocumentLinkService(log)
+reader = assembly_reader.AssemblyReader(links, log)
+
+
+def step(message):
+    print("  [ok]", message, flush=True)
+
+
+stamp = time.strftime("%H%M%S")
+program = api._post("/api/v1/programs", {"code": "PC" + stamp, "name": "Push check " + stamp}, NONE)
+program = program.get("program", program)
+design = api._post("/api/v1/designs", {"code": "PCD" + stamp, "name": "Push check " + stamp,
+                                       "programId": program["id"], "designType": "Engineering"},
+                   NONE)
+design = design.get("design", design)
+D = design["id"]
+step("program and design created")
+
+
+def create(name, branch_id=None):
+    return api.create_item(CreateItemRequest(name=name, design_id=D, branch_id=branch_id, part_type="Manufacture"))
+
+
+def document(name, item=None, branch_id=None, assembly=False):
+    doc = App.newDocument(name)
+    doc.addObject("Assembly::AssemblyObject", "Assembly") if assembly else doc.addObject("Part::Box", "Box")
+    doc.recompute()
+    doc.saveAs(os.path.join(work, name + ".FCStd"))
+    if item is not None:
+        links.write(doc, DocumentLink(item_id=item.id, master_id=item.master_id, item_number=item.item_number,
+                                      design_id=D, branch_id=branch_id))
+    doc.save()
+    return doc
+
+
+def place(asm_doc, doc, count=0):
+    obj = asm_doc.Assembly.newObject("App::Link", "Link")
+    obj.LinkedObject = doc.Box
+    if count:
+        obj.ElementCount = count
+    asm_doc.recompute()
+    asm_doc.save()
+    return obj
+
+
+def bom(item_id):
+    return {l.target.name: int(l.quantity) for l in api.get_bom_lines(item_id)}
+
+
+def actions(plan):
+    return sorted((r.action, r.name or r.label) for r in plan.rows)
+
+
+# --- main, never released, not checked out -----------------------------------
+bolt_i, plate_i, glue_i, asm_i = (create(n) for n in ("bolt", "plate", "glue", "asm"))
+bolt, plate, top = document("bolt", bolt_i), document("plate", plate_i), document("top", asm_i, assembly=True)
+place(top, bolt, 4)
+place(top, plate)
+api.batch_create_relationships([RelationshipCreate(source_id=asm_i.id, target_id=glue_i.id, quantity=1,
+                                                   find_number=1)], replace_existing=False)
+link = links.read(top)
+plan = push.plan(link, reader.read(top), False)
+assert actions(plan) == [("add", "bolt"), ("add", "plate"), ("remove", "glue")], actions(plan)
+result = push.execute(plan)
+assert not result.failures and result.added == 2, result
+assert bom(asm_i.id) == {"bolt": 4, "plate": 1, "glue": 1}, bom(asm_i.id)
+assert all(r.action in ("same", "remove") for r in push.plan(link, reader.read(top), False).rows)
+step("push on main adds lines and keeps the one CAD does not know")
+
+# --- change order branch: main must not move ---------------------------------
+eco = api.create_change_order(CreateChangeOrderRequest(design_ids=[D], name="Push check", change_type="ECO",
+                                                       reason_for_change="check"))
+checkout = flows.check_out(link, top.FileName, "", eco.id)
+link = checkout.link
+assert link.branch_id
+new_i = create("cover", link.branch_id)  # exists on the change order only
+cover = document("cover", new_i, link.branch_id)
+place(top, plate, 2)
+place(top, cover)
+tree = reader.read(top)
+plan = push.plan(link, tree, True)
+assert actions(plan) == [("add", "cover"), ("change", "plate"), ("remove", "glue"), ("same", "bolt")], actions(plan)
+next(r for r in plan.rows if r.action == "remove").selected = True
+result = push.execute(plan)
+assert not result.failures and (result.added, result.changed, result.removed) == (1, 1, 1), result
+assert bom(result.item.id) == {"bolt": 4, "plate": 3, "cover": 1}, bom(result.item.id)
+assert bom(asm_i.id) == {"bolt": 4, "plate": 1, "glue": 1}, ("main moved", bom(asm_i.id))
+step(f"push on a branch leaves main alone (own row: {result.item.id != asm_i.id})")
+link.item_id = result.item.id
+
+# --- check in with structure + STEP source -----------------------------------
+top.save()
+structure = build_structure_snapshot(tree, assembly_reader.cad_system(), "push-check/1")
+done = flows.check_in(link, top.FileName, CheckInOptions(commit_message="push check", structure=structure,
+                                                         step_file_path=export.export_step(top, log, work),
+                                                         keep_checked_out=True))
+stored = api._get(f"/api/v1/files/{done.new_file_id}/structure", NONE)["snapshot"]
+assert stored == structure, stored
+step(f"CAD structure stored on the checked-in version ({len(stored['rows'])} rows)")
+main_branch = flows.ensure_design_context(D).main_branch_id
+listing = api.get_item_files(done.updated_link.item_id, link.branch_id, main_branch).files
+steps = [f for f in listing if f.display_name.endswith(".step")]
+assert steps and done.new_file_id in str(steps[0].extra), steps
+step("STEP records the native file it came from")
+item = api.get_item(done.updated_link.item_id)
+assert flows.push_structure(item, done.updated_link, top.FileName, structure)
+step("Push can resend the structure while the file is current")
+
+# Pushing again after the check-in finds nothing to do.
+again = push.plan(done.updated_link, reader.read(top), True)
+assert {r.action for r in again.rows} == {"same"}, actions(again)
+step("a second push has nothing to change")
+print("PUSH CHECK OK")
