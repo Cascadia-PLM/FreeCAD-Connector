@@ -103,4 +103,86 @@ assert not documents.is_assembly(imported)
 asm = imported.addObject("Assembly::AssemblyObject", "Assembly")
 assert documents.is_assembly(imported) and documents.document_type_name(imported) == "Assembly"
 
+# ---- assembly reader, on real linked documents ------------------------------
+from cascadia_plm.freecad_bridge.assembly_reader import AssemblyReader, cad_system  # noqa: E402
+from cascadia_plm.plm.assembly import build_structure_snapshot, flatten_components  # noqa: E402
+
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+adir = tempfile.mkdtemp(prefix="cascadia-asm-")
+
+
+def new_part(name):
+    d = App.newDocument(name)
+    d.addObject("Part::Box", "Box")
+    d.recompute()
+    d.saveAs(os.path.join(adir, name + ".FCStd"))
+    links.write(d, DocumentLink(item_id=name, master_id="m-" + name, item_number="PN-" + name))
+    d.save()
+    return d
+
+
+def link_to(parent, target, type_id="App::Link", count=0):
+    obj = parent.newObject(type_id, "Link")
+    obj.LinkedObject = target
+    if count:
+        obj.ElementCount = count
+    return obj
+
+
+bolt, plate = new_part("bolt"), new_part("plate")
+sub = App.newDocument("sub")
+sub.saveAs(os.path.join(adir, "sub.FCStd"))
+sub_asm = sub.addObject("Assembly::AssemblyObject", "Assembly")
+sub_asm.newObject("Assembly::JointGroup", "Joints")
+link_to(sub_asm, bolt.Box)
+link_to(sub_asm, bolt.Box)
+sub.recompute()
+sub.save()
+
+top = App.newDocument("top")
+top.saveAs(os.path.join(adir, "top.FCStd"))
+asm = top.addObject("Assembly::AssemblyObject", "Assembly")
+array = link_to(asm, bolt.Box, count=4)               # 4 bolts
+link_to(asm, array)                                    # a link to that array: 4 more
+link_to(asm, sub_asm, "Assembly::AssemblyLink")        # rigid sub-assembly
+link_to(asm, sub_asm, "Assembly::AssemblyLink").Rigid = False
+group = asm.newObject("App::DocumentObjectGroup", "Group")
+link_to(group, plate.Box)                              # listed by the group AND the assembly: 1 plate
+frame = asm.newObject("App::Part", "Frame")            # local container used twice: 2 more plates
+link_to(frame, plate.Box)
+link_to(asm, frame)
+asm.newObject("Part::Box", "Spacer")                   # modelled in place
+top.recompute()
+top.save()
+
+
+def check(tree):
+    flat = {c.file_name: c for c in flatten_components(tree.components)}
+    got = {n: c.quantity for n, c in flat.items()}
+    assert got == {"bolt.FCStd": 8, "sub.FCStd": 2, "plate.FCStd": 3}, got
+    assert flat["bolt.FCStd"].link.item_number == "PN-bolt" and flat["sub.FCStd"].link is None
+    assert flat["plate.FCStd"].link.item_number == "PN-plate"
+    assert [c.label for c in tree.local_parts] == ["Spacer"], tree.local_parts
+    sub_node = next(c for c in tree.components if c.file_name == "sub.FCStd")
+    assert [(c.file_name, c.quantity) for c in sub_node.children] == [("bolt.FCStd", 2)], sub_node.children
+    assert not tree.broken
+
+
+reader = AssemblyReader(links, log)
+check(reader.read(top))
+top_path = top.FileName
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+top = App.openDocument(top_path)  # FreeCAD loads linked documents partially: Meta must still be there
+check(reader.read(top))
+snapshot = build_structure_snapshot(reader.read(top), cad_system(), "test")
+assert snapshot["cadSystem"].startswith("FreeCAD 1") and len(snapshot["rows"]) >= 6
+
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+os.remove(os.path.join(adir, "plate.FCStd"))
+broken = reader.read(App.openDocument(top_path)).broken
+assert broken and all(c.label == "plate.FCStd" for c in broken), broken
+
 print("BRIDGE OK")

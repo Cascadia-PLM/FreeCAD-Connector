@@ -14,9 +14,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import config as cfg
-from .freecad_bridge import documents, export
+from .freecad_bridge import assembly_reader, documents, export
 from .freecad_bridge.document_link_service import DocumentLinkService
 from .freecad_bridge.metadata_extractor import MetadataExtractor
+from .plm.assembly import AssemblyTree, build_structure_snapshot
+from .plm.bom_push import UNAVAILABLE, UNLINKED, BomPush
 from .plm.cancellation import CancellationToken
 from .plm.client import CascadiaApiClient, UploadSpec
 from .plm.config_manager import ConfigManager
@@ -27,7 +29,7 @@ from .plm.file_manager import FileManager
 from .plm.logger import Logger
 from .plm.models import (CascadiaApiError, CascadiaItem, CreateItemRequest, EditContext,
                          is_working_revision)
-from .plm.pdm_workflows import CheckInOptions, PdmWorkflows
+from .plm.pdm_workflows import CheckInOptions, PdmWorkflows, is_native_file
 from .plm import property_sync as ps
 
 
@@ -55,6 +57,8 @@ class PlmController:
         self._links = DocumentLinkService(logger)
         self._files = FileManager(config, logger)
         self._workflows = PdmWorkflows(self._api, config, self._files, logger)
+        self._bom_push = BomPush(self._api, self._workflows, logger)
+        self._assemblies = assembly_reader.AssemblyReader(self._links, logger)
         self._catalog = ContextCatalog(self._api, config, logger)
 
         self.is_connected = False
@@ -318,6 +322,7 @@ class PlmController:
         # Export derivatives before the async phase (FreeCAD API must stay on this thread).
         step_path = export.export_step(doc, self._logger) if dialog.export_step else None
         png_path = export.export_png(doc, self._logger) if dialog.upload_thumbnail else None
+        structure = self._cad_structure(doc) if dialog.upload_file else None
 
         weight = f"{round(meta.mass_kg, 3)}" if meta.mass_kg is not None else None
         request = CreateItemRequest(
@@ -334,12 +339,16 @@ class PlmController:
             created = self._api.create_item(request, ct)
             convert_job_id = None
             warning = None
+            native_file_id = None
             if upload_file:
                 progress("Uploading FreeCAD file…")
                 specs = [UploadSpec(local_path, "Native FreeCAD file")]
                 if png_path:
                     specs.append(UploadSpec(png_path, is_thumbnail=True))
-                self._api.upload_files(created.id, branch_id, specs, ct)
+                uploaded = self._api.upload_files(created.id, branch_id, specs, ct)
+                native_file_id = next((f.id for f in uploaded.files if is_native_file(f.display_name)), None)
+                if structure and native_file_id:
+                    self._workflows.send_structure(native_file_id, structure, ct)
             # The web-viewer derivative is best-effort, exactly as in Check In:
             # the item and its native file already exist server-side, so a
             # failure here (e.g. the conversion queue being down) must not
@@ -348,7 +357,8 @@ class PlmController:
                 try:
                     progress("Uploading STEP for the web viewer…")
                     step_upload = self._api.upload_files(
-                        created.id, branch_id, [UploadSpec(step_path, "STEP derivative (auto-exported)")], ct)
+                        created.id, branch_id, [UploadSpec(step_path, "STEP derivative (auto-exported)",
+                                                           derivative_source_file_id=native_file_id)], ct)
                     if step_upload.files:
                         convert_job_id = self._api.convert_file(step_upload.files[0].id, mesh_quality, ct).job_id
                 except CascadiaApiError as ex:
@@ -604,7 +614,8 @@ class PlmController:
         options = CheckInOptions(commit_message=dialog.commit_message, upload_file=dialog.upload_file,
                                  property_changes=changes, step_file_path=step_path, thumbnail_path=png_path,
                                  keep_checked_out=dialog.keep_checked_out,
-                                 mesh_quality=self._config.config.step_mesh_quality)
+                                 mesh_quality=self._config.config.step_mesh_quality,
+                                 structure=self._cad_structure(doc) if dialog.upload_file else None)
 
         outcome = self._run_with_progress("Check In", lambda p, ct: self._workflows.check_in(link, local_path, options, p, ct))
         if not outcome.ok or outcome.result is None:
@@ -787,12 +798,109 @@ class PlmController:
             qt.info("Link removed.")
 
     def cmd_push(self) -> None:
+        """Compare the assembly with its item's BOM, then write what the user picks."""
         from .gui import qt
+        from .gui.push_dialog import PushDialog
 
         if not self._require_connection():
             return
-        qt.info("Push (assembly tree + BOM) arrives in Phase 2 of the add-in — part-level workflows first.\n"
-                "Check out / check in / sync properties all work per document today.")
+        doc, link = self._require_linked_doc()
+        if doc is None or link is None:
+            return
+        local_path = documents.doc_path(doc)
+
+        tree = self._assemblies.read(doc)
+        if tree.broken:
+            # Their instances would silently drop out of the counts.
+            names = "\n".join(f"• {c.detail or c.label}" for c in tree.broken[:10])
+            qt.error("Some components could not be loaded, so the BOM would be incomplete:\n\n" + names
+                     + "\n\nRestore or relink these files, reopen the assembly, then Push again.")
+            return
+        if not tree.components:
+            qt.info("This assembly has no components yet.")
+            return
+
+        entry = self._files.get_entry(local_path)
+        checked_out_by_me = bool(entry and entry.checked_out_by_me)
+        # The stored structure must describe the vault's bytes, not newer local work.
+        was_dirty = documents.is_modified(doc)
+        in_sync_with_vault = bool(entry and entry.server_file_id and not was_dirty
+                                  and not self._files.is_locally_modified(local_path))
+
+        outcome = self._run_with_progress(
+            "Push", lambda p, ct: self._bom_push.plan(link, tree, checked_out_by_me, p, ct))
+        if not outcome.ok or outcome.result is None:
+            return
+        plan = outcome.result
+
+        structure = self._cad_structure(doc, tree) if in_sync_with_vault and not plan.blocked_reason else None
+        dialog = PushDialog(plan, self._push_notes(tree, in_sync_with_vault), structure is not None)
+        if dialog.exec() != _ACCEPTED:
+            return
+        left_out = plan.count(UNLINKED) + plan.count(UNAVAILABLE)
+
+        def work(progress, ct):
+            result = self._bom_push.execute(plan, progress, ct)
+            sent = False
+            if structure is not None and result.item is not None:
+                progress("Sending CAD structure…")
+                sent = self._workflows.push_structure(result.item, link, local_path, structure, ct)
+            return result, sent
+
+        outcome = self._run_with_progress("Push", work)
+        if not outcome.ok or outcome.result is None:
+            return
+        result, sent = outcome.result
+
+        if result.item is not None and result.item.id != link.item_id:  # the save gave the branch its own row
+            link.item_id = result.item.id
+            self._links.write(doc, link)
+            if not was_dirty:  # never save the user's unsaved work for them
+                self._save_doc_silently(doc)
+                if in_sync_with_vault:
+                    self._files.refresh_local_hash(local_path)
+            if entry is not None:
+                entry.item_id = result.item.id
+                self._files.update_entry(entry)
+        self.refresh_doc_state()
+
+        done = [f"{n} {word}" for n, word in ((result.added, "added"), (result.changed, "changed"),
+                                              (result.removed, "removed")) if n]
+        message = f"BOM of {link.item_number}: " + (", ".join(done) if done else "no lines changed") + "."
+        if sent:
+            message += "\nCAD structure sent."
+        if left_out:
+            message += f"\n{left_out} component{' was' if left_out == 1 else 's were'} left out."
+        if result.failures:
+            qt.warning(message + "\n\nNot written:\n" + "\n".join(f"• {f}" for f in result.failures[:15]))
+        else:
+            qt.info(message)
+
+    @staticmethod
+    def _push_notes(tree: AssemblyTree, in_sync_with_vault: bool) -> List[str]:
+        notes = []
+        local = tree.local_parts
+        if local:
+            names = ", ".join(c.label for c in local[:5]) + (", …" if len(local) > 5 else "")
+            notes.append(f"Modelled inside the assembly file, so not on the BOM: {names}. "
+                         "Move a part to its own file to give it an item.")
+        if any(c.children for c in tree.components if c.kind == "external"):
+            notes.append("A sub-assembly is one line here. Push its own BOM from its own document.")
+        if not in_sync_with_vault:
+            notes.append("The local file differs from the vault, so the CAD structure goes with your next Check In.")
+        return notes
+
+    def _cad_structure(self, doc, tree: Optional[AssemblyTree] = None) -> Optional[Dict[str, Any]]:
+        """The structure snapshot of an assembly document; None for a part.
+        Best-effort: it must never stop a check-in."""
+        if not documents.is_assembly(doc):
+            return None
+        try:
+            return build_structure_snapshot(tree or self._assemblies.read(doc), assembly_reader.cad_system(),
+                                            f"cascadia-freecad-connector/{cfg.ADDON_VERSION}")
+        except Exception as ex:  # noqa: BLE001
+            self._logger.error("Could not read the assembly structure", ex)
+            return None
 
     # ------------------------------------------------------------------
     # Document events (wired by the workbench's document observer)
@@ -844,7 +952,9 @@ class PlmController:
             link = DocumentLink(item_id=entry.item_id, master_id=entry.master_id, item_number=entry.item_number,
                                 design_id=entry.design_id, branch_id=entry.branch_id, file_id=entry.server_file_id)
             options = CheckInOptions(commit_message="Checked in on close from FreeCAD", upload_file=True,
-                                     mesh_quality=self._config.config.step_mesh_quality)
+                                     mesh_quality=self._config.config.step_mesh_quality,
+                                     # The bytes on disk are what goes up: skip it when unsaved edits differ.
+                                     structure=None if documents.is_modified(doc) else self._cad_structure(doc))
             self._run_with_progress("Check In", lambda p, ct: self._workflows.check_in(link, file_name, options, p, ct))
         except Exception as ex:  # noqa: BLE001
             self._logger.error("Check-in-on-close failed", ex)

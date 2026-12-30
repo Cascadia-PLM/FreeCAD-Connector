@@ -226,6 +226,63 @@ def run() -> bool:
     assert link_after is not None and link_after.item_id == "i1", link_after
     assert any("Created PN-SMOKE-1" in t and "conversion could not be queued" in t for t in seen_boxes), seen_boxes
     log("new part ok (linked despite failed convert; warning reported)")
+
+    # Push end-to-end: a real assembly with one linked and one unlinked
+    # component, against a BOM that also has a line CAD knows nothing about.
+    other = App.newDocument("SmokeOther")
+    other.addObject("Part::Box", "Box")
+    other.recompute()
+    assert documents.save_as(other, os.path.join(tmp, "SmokeOther.FCStd"))
+    asm_doc = App.newDocument("SmokeAsm")
+    assert documents.save_as(asm_doc, os.path.join(tmp, "SmokeAsm.FCStd"))
+    asm = asm_doc.addObject("Assembly::AssemblyObject", "Assembly")
+    for target, n in ((box, 3), (other.Box, 0)):
+        lk = asm.newObject("App::Link", "Link")
+        lk.LinkedObject = target
+        if n:
+            lk.ElementCount = n
+    asm_doc.recompute()
+    controller._links.write(asm_doc, DocumentLink(item_id="a1", master_id="ma1", item_number="PN-ASM", design_id="d1"))
+    assert documents.save(asm_doc)
+    documents._activate(asm_doc)
+    part_json = {"id": "i1", "masterId": "m1", "itemNumber": "PN-SMOKE-1", "name": "Smoke", "designId": "d1"}
+    glue_json = {"id": "g1", "masterId": "mg1", "itemNumber": "PN-GLUE", "name": "Glue", "designId": "d1"}
+    ROUTES.update({
+        ("GET", "/api/v1/items/a1"): (200, {"data": {"item": {"id": "a1", "masterId": "ma1", "itemNumber": "PN-ASM",
+                                                              "name": "Assembly", "designId": "d1"}}}),
+        ("GET", "/api/v1/items/a1/edit-context"): (200, {"data": {"editContext": {"isMainProtected": False}}}),
+        ("GET", "/api/v1/items/a1/relationships"): (200, {"data": {"relationships": [
+            {"id": "r1", "targetId": "g1", "quantity": "1", "findNumber": 1, "targetItem": glue_json}]}}),
+        ("GET", "/api/v1/items/i1/at-context"): (200, {"data": {"item": part_json, "existsAtContext": True}}),
+        ("POST", "/api/v1/relationships/batch-create"): (201, {"data": {"created": 1, "skipped": 0, "errors": []}}),
+    })
+    controller.refresh_status_bar()
+    pump(100)
+    assert Gui.Command.get(cfg.CMD_PUSH).isActive()
+    seen_boxes.clear()
+    seen_rows = []
+
+    def drive_push():
+        from cascadia_plm.gui.push_dialog import PushDialog
+        dlgs = [w for w in app.topLevelWidgets() if isinstance(w, PushDialog) and w.isVisible()]
+        if not dlgs:
+            QtCore.QTimer.singleShot(100, drive_push)
+            return
+        d = dlgs[0]
+        seen_rows.extend([d._table.item(i, c).text() for c in range(1, 6)] for i in range(d._table.rowCount()))
+        d.grab().save(os.path.join(LOG_DIR, "push_dialog.png"))
+        assert d._push_btn.text() == "Push 1 change", d._push_btn.text()
+        d._push_btn.click()
+
+    box_timer.start(100)
+    QtCore.QTimer.singleShot(300, drive_push)
+    controller.cmd_push()
+    pump(300)
+    box_timer.stop()
+    assert seen_rows == [["Left out", "", "SmokeOther", "", "1"], ["Add", "PN-SMOKE-1", "Smoke", "", "3"],
+                         ["Remove", "PN-GLUE", "Glue", "1", ""]], seen_rows
+    assert any("1 added" in t and "1 component was left out" in t for t in seen_boxes), seen_boxes
+    log("push ok (preview, write, summary)")
     httpd.shutdown()
     controller._config.config.cascadia_url = "http://127.0.0.1:9"
 
@@ -240,8 +297,10 @@ def run() -> bool:
     from cascadia_plm.gui.eco_guide_dialog import EcoGuideDialog
     from cascadia_plm.gui.check_in_dialog import CheckInDialog
     from cascadia_plm.gui.sync_properties_dialog import SyncPropertiesDialog
+    from cascadia_plm.gui.push_dialog import PushDialog
     from cascadia_plm.gui.status_dialog import StatusDialog
     from cascadia_plm.gui.text_prompt import TextPromptDialog
+    from cascadia_plm.plm.bom_push import BomPlan, BomRow
     from cascadia_plm.plm.models import CascadiaItem, EditContext, VaultFile
     from cascadia_plm.plm.pdm_workflows import ResolvedDocument
     from cascadia_plm.plm import property_sync as ps
@@ -264,6 +323,8 @@ def run() -> bool:
         ("EcoGuide", lambda: EcoGuideDialog(c._api, c._logger, "d-1", "PN-SMOKE")),
         ("CheckIn", lambda: CheckInDialog("PN-SMOKE · change branch\nFile: SmokePart.FCStd", True, True, True)),
         ("SyncProps", lambda: SyncPropertiesDialog("PN-SMOKE — Smoke", rows)),
+        ("Push (blocked)", lambda: PushDialog(BomPlan(item=item, rows=[BomRow("add", "Smoke", selected=True)],
+                                                      blocked_reason="Check out PN-SMOKE to push its BOM."), [], False)),
         ("Status", lambda: StatusDialog(c._api, resolved)),
         ("TextPrompt", lambda: TextPromptDialog("New Workspace", "Workspace name:")),
     ]

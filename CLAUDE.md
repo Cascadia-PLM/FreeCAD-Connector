@@ -17,6 +17,9 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
   activates the workbench, instantiates every dialog, and exits (writes
   `%TEMP%\CascadiaFreeCAD\gui_smoke.log`).
 - Headless API check sharing the real client: `python tools\api_harness.py smoke http://localhost:3001 <csc_key>`.
+- Live Push check (real documents, creates its own program/design on a dev server):
+  set `CASCADIA_URL` + `CASCADIA_KEY`, then
+  `FreeCADCmd -c "exec(open('tools/push_check.py').read())"` from the repo root.
 - Logs: `%AppData%\Cascadia\FreeCAD\Logs\CascadiaFreeCAD_YYYYMMDD.log`.
   Config: `%AppData%\Cascadia\FreeCAD\config.json`. Workspace + cache:
   `Documents\Cascadia\` (`.cascadia-freecad-cache.json`).
@@ -29,6 +32,10 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
   per version, branch-scoped listing with released-row fallback) live there.
   `client.py` hard-codes per-endpoint branch addressing — check the method
   comment before "fixing" a param spelling.
+  Push is `assembly.py` (component tree → flat BOM, structure snapshot) +
+  `bom_push.py` (`plan` reads and compares, `execute` writes what the user left
+  ticked). Never use `replaceExisting` there: it deletes lines CAD knows nothing
+  about, with their find numbers, designators and option conditions.
 - `cascadia_plm/freecad_bridge/` — the only non-GUI layer importing FreeCAD.
   The PLM link is `CascadiaPLM_*` keys in `doc.Meta` (assign the whole dict
   back — `doc.Meta` returns a copy). Mass = Σ top-level shape volume ×
@@ -55,6 +62,12 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
   lost — `_prepare_doc_for_update` asks save/discard/cancel first).
 - `App.loadFile(path)` imports STEP/IGES/BREP/STL/GLB/… into a NEW document;
   `Import.export(objs, path)` writes STEP; `view.saveImage` is GUI-only.
+- Assembly structure (`assembly_reader.py`): a component is the linked object's
+  DOCUMENT; `Group` lists a nested group's members twice (group + assembly);
+  `ElementCount` multiplies; an `AssemblyLink` holds copies of the
+  sub-assembly's links, so follow `LinkedObject`; an unloadable link reads as
+  `LinkedObject is None` and names its file only in `getStatusString()`. Linked
+  documents may load partially, but their `Meta` is intact.
 - Workbench menus/toolbars exist only while the workbench is active; the
   status-bar label persists across workbenches.
 
@@ -81,6 +94,15 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
   `changeType`. Client side that is `client.create_change_order` /
   `CreateChangeOrderRequest` — `create_item` raises rather than spend the
   round-trip.
+- BOM edges hang off one item VERSION and name one child version: compare by
+  `masterId`. A plain branch checkout can still share its row with main, so save
+  the item on the branch before editing its lines (new row id, new line ids).
+  Each BOM edit commits to history by itself. Deleting a line needs `parts:delete`.
+- Since 0.7 an unknown key in a JSON body is a 400, not a no-op.
+- `PUT /files/{id}/structure` (0.7+) stores the CAD structure on one native file
+  version; each check-in starts a version without one. A derived upload names
+  its source with `<key>_derivativeSourceFileId`. Contract:
+  `docs/connectors/cad-structure-snapshots.md` in Cascadia-App.
 - `PUT /items/{id}?branchId=` (the versioned commit) additionally requires
   **program membership** for the design's program (`ProgramService.canUserAccess`)
   — even Administrators get 403 `PERMISSION_DENIED` on designs in programs they
@@ -96,10 +118,11 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
 
 - Phase 0 + 1 at parity with the SolidWorks add-in (connect, link, new part,
   search, status, check out/in/cancel, get latest, property sync, STEP pipeline,
-  guided ECO flow). **Push (assembly tree + BOM) is a Phase-2 placeholder** —
-  `cmd_push` shows the same "arrives in Phase 2" message as the SW add-in; a
-  FreeCAD `Assembly::AssemblyObject` / `App::Link` BOM extractor is the first
-  piece to build when Phase 2 starts.
+  guided ECO flow).
+- Phase 2: **Push** writes the active assembly's single-level BOM (the SW add-in
+  still has a placeholder). Not built: pushing a whole tree in one go, creating
+  items for unlinked components, and items for parts modelled inside the
+  assembly file (Fasteners-workbench screws are such parts).
 - The STEP → GLB/thumbnail pipeline (`POST /files/{id}/convert`) needs the
   conversion queue + CAD workers (RabbitMQ/Docker). Without them the server
   answers 500 `DB_QUERY_FAILED` (its mapper mislabels the AMQP ECONNREFUSED).

@@ -33,6 +33,7 @@ from .models import (
     AtContextResponse,
     BatchCheckoutResponse,
     BatchRelationshipResponse,
+    BomLine,
     Branch,
     ByFilenameResponse,
     CascadiaApiError,
@@ -69,6 +70,9 @@ class UploadSpec:
     file_path: str
     description: Optional[str] = None
     is_thumbnail: bool = False
+    # The vault file (of the same item) this one was exported from, e.g. the
+    # .FCStd behind a STEP. The server stores its id + version on the new file.
+    derivative_source_file_id: Optional[str] = None
 
 
 def _q(segment: str) -> str:
@@ -390,6 +394,8 @@ class CascadiaApiClient:
                 fields.append((f"{key}_description", spec.description))
             if spec.is_thumbnail:
                 fields.append((f"{key}_isThumbnail", "true"))
+            if spec.derivative_source_file_id:
+                fields.append((f"{key}_derivativeSourceFileId", spec.derivative_source_file_id))
         body, content_type = multipart.build_multipart(fields)
         data = self._send("POST", f"/api/v1/items/{_q(item_id)}/files/upload", None, ct,
                           raw_body=body, content_type=content_type, timeout=TRANSFER_TIMEOUT)
@@ -485,9 +491,32 @@ class CascadiaApiClient:
     def set_item_thumbnail(self, item_id: str, file_id: str, ct: CancellationToken = NONE) -> None:
         self._send("PUT", f"/api/v1/items/{_q(item_id)}/files/thumbnail", {"fileId": file_id}, ct)
 
+    def put_file_structure(self, file_id: str, snapshot: Dict[str, Any], ct: CancellationToken = NONE) -> None:
+        """Store the CAD file's own structure on ONE native file version
+        (replaces the whole snapshot; see plm/assembly.py for the contract).
+        A check-in returns a new fileId that starts without one, so this goes
+        to the id the check-in returned. 409 = that version was superseded.
+        Servers before 0.7 have no such route (404).
+        """
+        self._send("PUT", f"/api/v1/files/{_q(file_id)}/structure", snapshot, ct)
+
     # ------------------------------------------------------------------
     # Relationships
     # ------------------------------------------------------------------
+
+    def get_bom_lines(self, item_id: str, ct: CancellationToken = NONE) -> List[BomLine]:
+        """The BOM lines OF ONE VERSION ROW - pass the working-copy id on a branch."""
+        return self._extract_list(self._get(f"/api/v1/items/{_q(item_id)}/relationships?type=BOM", ct),
+                                  BomLine, "relationships")
+
+    def update_relationship(self, relationship_id: str, changes: Dict[str, Any],
+                            ct: CancellationToken = NONE) -> None:
+        """Only the keys sent change; an explicit null clears."""
+        self._send("PUT", f"/api/v1/relationships/{_q(relationship_id)}", changes, ct)
+
+    def delete_relationship(self, relationship_id: str, ct: CancellationToken = NONE) -> None:
+        """Needs parts:delete (adding and editing lines need parts:update)."""
+        self._send("DELETE", f"/api/v1/relationships/{_q(relationship_id)}", None, ct)
 
     def batch_create_relationships(self, relationships: List[RelationshipCreate], replace_existing: bool,
                                    ct: CancellationToken = NONE) -> BatchRelationshipResponse:
