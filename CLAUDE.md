@@ -34,7 +34,9 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
   comment before "fixing" a param spelling.
   Push is `assembly.py` (component tree → flat BOM, structure snapshot) +
   `bom_push.py` (`plan` reads and compares, `execute` writes what the user left
-  ticked). Never use `replaceExisting` there: it deletes lines CAD knows nothing
+  ticked; `plan_tree` / `execute_tree` run that per assembly document, each in
+  its own link's branch context, sub-assemblies written first). Never use
+  `replaceExisting` there: it deletes lines CAD knows nothing
   about, with their find numbers, designators and option conditions.
 - `cascadia_plm/freecad_bridge/` — the only non-GUI layer importing FreeCAD.
   The PLM link is `CascadiaPLM_*` keys in `doc.Meta` (assign the whole dict
@@ -133,6 +135,16 @@ against it, so a change there is a protocol change.
 - FreeCAD does not keep `.FCStd` open: downloads can overwrite the file while
   the document is loaded, then `doc.restore()` reloads (unsaved edits are
   lost — `_prepare_doc_for_update` asks save/discard/cancel first).
+- Opening an assembly loads its sub-assemblies **partially** (`doc.Partial`):
+  objects nothing links to are missing, and `save()` is skipped without an
+  error. Go through `documents.load_fully` before counting in or writing to one.
+  It reopens the document, so old Python handles to it are dead, and observers
+  see a close (`controller._load_fully` mutes the check-in prompt).
+- `doc.save()` leaves the GUI's `Modified` flag set, and saving or reopening a
+  document flags the ones linking to it: use `documents.save` and
+  `documents.unmodified_stay_so`.
+- FreeCAD finishes closing a document from the event loop, by name: one reopened
+  right after `App.closeDocument` is closed again.
 - `App.loadFile(path)` imports STEP/IGES/BREP/STL/GLB/… into a NEW document;
   `Import.export(objs, path)` writes STEP; `view.saveImage` is GUI-only.
 - Assembly structure (`assembly_reader.py`): a component is the linked object's
@@ -197,8 +209,8 @@ against it, so a change there is a protocol change.
 - Phase 0 + 1 at parity with the SolidWorks add-in (connect, link, new part,
   search, status, check out/in/cancel, get latest, property sync, STEP pipeline,
   guided ECO flow).
-- Phase 2: **Push** writes the active assembly's single-level BOM (the SW add-in
-  still has a placeholder). Not built: pushing a whole tree in one go, creating
+- Phase 2: **Push** writes the BOMs of the active assembly and its linked
+  sub-assemblies (the SW add-in still has a placeholder). Not built: creating
   items for unlinked components, and items for parts modelled inside the
   assembly file (Fasteners-workbench screws are such parts).
 - The STEP → GLB/thumbnail pipeline (`POST /files/{id}/convert`) needs the

@@ -6,6 +6,10 @@ Two passes, so nothing is written that the user has not seen:
               ``BomRow`` per difference (and per thing Push cannot do).
 - ``execute`` writes the rows the user left selected.
 
+``plan_tree`` / ``execute_tree`` do the same for an assembly and its
+sub-assemblies: each one's BOM belongs to its own item, in the context its own
+document is linked in, so a tree is a list of independent single-level plans.
+
 Rules worth knowing before changing this:
 
 - Lines and components match on ``masterId``. A line names one version of the
@@ -42,6 +46,9 @@ UNLINKED = "unlinked"        # the component's document has no Cascadia item
 UNAVAILABLE = "unavailable"  # linked, but unusable here; see note
 CONFLICT = "conflict"        # several lines for one child: a person decides
 
+# (row id, branch) -> the version found there, or why there is none.
+ResolvedItems = Dict[Tuple[str, Optional[str]], Tuple[Optional[CascadiaItem], str]]
+
 WRITABLE = (ADD, CHANGE, REMOVE)
 BATCH_SIZE = 500
 
@@ -72,6 +79,19 @@ class BomPlan:
     # Why this BOM cannot be written now (the comparison still shows). None = it can.
     blocked_reason: Optional[str] = None
     baseline: Counter = field(default_factory=Counter)
+    # Set as soon as execute may have written, so that it survives an error or
+    # a cancel: the document must learn about a new item row either way.
+    result: Optional["PushResult"] = None
+
+    @property
+    def title(self) -> str:
+        if self.item is not None:
+            return f"{self.item.item_number} — {self.item.name}"
+        return self.link.item_number or "Unknown item"
+
+    @property
+    def in_sync(self) -> bool:
+        return self.item is not None and all(r.action == SAME for r in self.rows)
 
     def count(self, action: str) -> int:
         return sum(1 for r in self.rows if r.action == action)
@@ -86,6 +106,21 @@ class PushResult:
     failures: List[str] = field(default_factory=list)
 
 
+@dataclass
+class PushSource:
+    """One assembly document of the tree being pushed."""
+
+    link: DocumentLink
+    tree: AssemblyTree
+    checked_out_by_me: bool = False
+    problem: Optional[str] = None  # why its component counts cannot be trusted
+
+
+def _is_fatal(ex: CascadiaApiError) -> bool:
+    """Nothing after this can work either."""
+    return ex.is_auth_failure or ex.code in ("UNREACHABLE", "TIMEOUT")
+
+
 def _fingerprint(line: BomLine) -> Tuple[Any, ...]:
     """A line's content, apart from its id (which a new working copy changes)."""
     return (line.target_master_id, dec_str(line.quantity), line.find_number, line.reference_designator or "")
@@ -98,11 +133,83 @@ class BomPush:
         self._logger = logger
 
     # ------------------------------------------------------------------
+    # Whole tree
+    # ------------------------------------------------------------------
+
+    def plan_tree(self, sources: List[PushSource], progress: ProgressFn = None,
+                  ct: CancellationToken = NONE) -> List[BomPlan]:
+        """One plan per source, in the same order. ``sources[0]`` is the
+        assembly being pushed; a problem there raises, while one in a
+        sub-assembly only blocks that sub-assembly."""
+        plans: List[BomPlan] = []
+        seen: ResolvedItems = {}
+        for n, source in enumerate(sources):
+            ct.check()
+            prefix = f"{source.link.item_number or source.tree.file_name}: " if len(sources) > 1 else ""
+
+            def step(message: str, prefix: str = prefix) -> None:
+                report(progress, prefix + message)
+
+            if n and source.problem:
+                plans.append(BomPlan(link=source.link, blocked_reason=source.problem))
+                continue
+            try:
+                plans.append(self.plan(source.link, source.tree, source.checked_out_by_me, step, ct, seen))
+            except CascadiaApiError as ex:
+                if n == 0 or _is_fatal(ex):
+                    raise
+                plans.append(BomPlan(link=source.link, blocked_reason=ex.message))
+        self._block_shared_items(sources, plans)
+        return plans
+
+    @staticmethod
+    def _block_shared_items(sources: List[PushSource], plans: List[BomPlan]) -> None:
+        """Two documents linked to one item would overwrite each other's BOM.
+        The assembly the user is pushing wins; otherwise a person decides."""
+        by_item: Dict[str, List[int]] = {}
+        for n, plan in enumerate(plans):
+            if plan.item is not None:
+                by_item.setdefault(plan.item.master_id or plan.item.id, []).append(n)
+        for group in by_item.values():
+            if len(group) < 2:
+                continue
+            names = ", ".join(sorted(sources[n].tree.file_name for n in group))
+            for n in group:
+                if n:
+                    plans[n].blocked_reason = f"Several files are linked to this item: {names}."
+
+    def execute_tree(self, plans: List[BomPlan], progress: ProgressFn = None, ct: CancellationToken = NONE) -> None:
+        """Write the selected rows of every plan, sub-assemblies first. The
+        outcome is in each ``plan.result``, also when this raises."""
+        for n in range(len(plans) - 1, -1, -1):
+            plan = plans[n]
+            ct.check()
+            try:
+                self.execute(plan, progress, ct)
+            except CascadiaApiError as ex:
+                if _is_fatal(ex):
+                    raise
+                self._logger.warning(f"BOM of {plan.title}: {ex.code} {ex.message}")
+                assert plan.result is not None
+                plan.result.failures.append(ex.message)
+            old, new = plan.item, plan.result.item if plan.result else None
+            if old is None or new is None or old.id == new.id:
+                continue
+            # The save gave this sub-assembly its own row on the branch: lines
+            # still to be added on that branch should name it.
+            for parent in plans[:n]:
+                if parent.link.branch_id == plan.link.branch_id:
+                    for row in parent.rows:
+                        if row.action == ADD and row.target_id == old.id:
+                            row.target_id = new.id
+
+    # ------------------------------------------------------------------
     # Plan
     # ------------------------------------------------------------------
 
     def plan(self, link: DocumentLink, tree: AssemblyTree, checked_out_by_me: bool,
-             progress: ProgressFn = None, ct: CancellationToken = NONE) -> BomPlan:
+             progress: ProgressFn = None, ct: CancellationToken = NONE,
+             seen: Optional[ResolvedItems] = None) -> BomPlan:
         report(progress, "Loading the BOM…")
         item = self._workflows.current_item(link, ct)
         if item is None:
@@ -127,7 +234,7 @@ class BomPush:
                 plan.rows.append(BomRow(UNLINKED, label=c.label, cad_quantity=c.quantity,
                                         note="Not in Cascadia yet. Open it and use New Part or Link."))
                 continue
-            child, problem = self._resolve_component(c.link, link, item, ct)
+            child, problem = self._resolve_component(c.link, link, item, ct, {} if seen is None else seen)
             if child is None:
                 plan.rows.append(BomRow(UNAVAILABLE, label=c.label, item_number=c.link.item_number,
                                         cad_quantity=c.quantity, note=problem))
@@ -178,22 +285,26 @@ class BomPush:
         return None  # never-released item on an unprotected main: editable as it stands
 
     def _resolve_component(self, child: DocumentLink, parent: DocumentLink, parent_item: CascadiaItem,
-                           ct: CancellationToken) -> Tuple[Optional[CascadiaItem], str]:
+                           ct: CancellationToken, seen: ResolvedItems) -> Tuple[Optional[CascadiaItem], str]:
         """The child version a line written in the parent's context should
         name: the parent branch's own when the design is shared, else main's."""
         same_design = bool(child.design_id) and child.design_id == (parent_item.design_id or parent.design_id)
         branch_id = parent.branch_id if same_design else None
-        try:
-            at = self._api.get_item_at_context(child.item_id, branch_id=branch_id, released=branch_id is None, ct=ct)
-        except CascadiaApiError as ex:
-            if ex.is_not_found or ex.status == 403:
-                return None, "Its item was deleted, or you have no access to it."
-            raise
-        if at.item is None:
-            return None, "It has no version on this branch yet (it may be on another change order)."
-        if (at.item.master_id or at.item.id) == (parent_item.master_id or parent_item.id):
+        key = (child.item_id, branch_id)
+        if key not in seen:  # the same bolt is in many sub-assemblies
+            try:
+                at = self._api.get_item_at_context(child.item_id, branch_id=branch_id, released=branch_id is None,
+                                                   ct=ct)
+                seen[key] = (at.item, "" if at.item is not None else
+                             "It has no version on this branch yet (it may be on another change order).")
+            except CascadiaApiError as ex:
+                if not (ex.is_not_found or ex.status == 403):
+                    raise
+                seen[key] = (None, "Its item was deleted, or you have no access to it.")
+        found, problem = seen[key]
+        if found is not None and (found.master_id or found.id) == (parent_item.master_id or parent_item.id):
             return None, "It is linked to the same item as the assembly itself."
-        return at.item, ""
+        return found, problem
 
     # ------------------------------------------------------------------
     # Execute
@@ -204,9 +315,9 @@ class BomPush:
         so one refused line is reported and the rest still go through; a
         re-run plans afresh and picks up whatever is left."""
         rows = [r for r in plan.rows if r.selected and r.writable]
+        result = plan.result = PushResult(item=plan.item)
         if plan.item is None or plan.blocked_reason or not rows:
-            return PushResult(item=plan.item)
-        result = PushResult(item=plan.item)
+            return result
 
         report(progress, "Checking the BOM…")
         self._require_unchanged(plan, self._api.get_bom_lines(plan.item.id, ct))
@@ -256,8 +367,8 @@ class BomPush:
         return result
 
     def _note_failure(self, result: PushResult, row: BomRow, ex: CascadiaApiError) -> None:
-        if ex.is_auth_failure or ex.code in ("UNREACHABLE", "TIMEOUT"):
-            raise ex  # nothing after this can work either
+        if _is_fatal(ex):
+            raise ex
         self._logger.warning(f"BOM {row.action} {row.item_number}: {ex.code} {ex.message}")
         result.failures.append(f"{row.item_number or row.label}: {ex.message}")
 

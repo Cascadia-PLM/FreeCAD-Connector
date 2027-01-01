@@ -241,12 +241,33 @@ def run() -> bool:
         lk.LinkedObject = target
         if n:
             lk.ElementCount = n
+    sub_doc = App.newDocument("SmokeSub")
+    assert documents.save_as(sub_doc, os.path.join(tmp, "SmokeSub.FCStd"))
+    sub_asm = sub_doc.addObject("Assembly::AssemblyObject", "Assembly")
+    sub_asm.newObject("App::Link", "Link").LinkedObject = box
+    sub_doc.addObject("Part::Box", "Loose")
+    sub_doc.recompute()
+    controller._links.write(sub_doc, DocumentLink(item_id="s1", master_id="ms1", item_number="PN-SUB", design_id="d1",
+                                                  branch_id="b1"))
+    assert documents.save(sub_doc)
+    sub_path = sub_doc.FileName
+    asm.newObject("App::Link", "Link").LinkedObject = sub_asm
     asm_doc.recompute()
     controller._links.write(asm_doc, DocumentLink(item_id="a1", master_id="ma1", item_number="PN-ASM", design_id="d1"))
     assert documents.save(asm_doc)
+    # Reopen: FreeCAD now loads the sub-assembly only partially, as in real use.
+    asm_path = asm_doc.FileName
+    wb.suppress_close_prompt = True
+    App.closeDocument("SmokeAsm")
+    App.closeDocument("SmokeSub")
+    wb.suppress_close_prompt = False
+    asm_doc = App.openDocument(asm_path)
+    assert App.getDocument("SmokeSub").Partial
+    controller._files.get_or_create_entry(sub_path).checked_out_by_me = True
     documents._activate(asm_doc)
     part_json = {"id": "i1", "masterId": "m1", "itemNumber": "PN-SMOKE-1", "name": "Smoke", "designId": "d1"}
     glue_json = {"id": "g1", "masterId": "mg1", "itemNumber": "PN-GLUE", "name": "Glue", "designId": "d1"}
+    sub_json = {"id": "s1", "masterId": "ms1", "itemNumber": "PN-SUB", "name": "Sub", "designId": "d1"}
     ROUTES.update({
         ("GET", "/api/v1/items/a1"): (200, {"data": {"item": {"id": "a1", "masterId": "ma1", "itemNumber": "PN-ASM",
                                                               "name": "Assembly", "designId": "d1"}}}),
@@ -255,6 +276,12 @@ def run() -> bool:
             {"id": "r1", "targetId": "g1", "quantity": "1", "findNumber": 1, "targetItem": glue_json}]}}),
         ("GET", "/api/v1/items/i1/at-context"): (200, {"data": {"item": part_json, "existsAtContext": True}}),
         ("POST", "/api/v1/relationships/batch-create"): (201, {"data": {"created": 1, "skipped": 0, "errors": []}}),
+        # The sub-assembly is checked out on a branch; its first save gives it a new row there.
+        ("GET", "/api/v1/items/s1"): (200, {"data": {"item": sub_json}}),
+        ("GET", "/api/v1/items/s1/at-context"): (200, {"data": {"item": sub_json, "existsAtContext": True}}),
+        ("GET", "/api/v1/items/s1/relationships"): (200, {"data": {"relationships": []}}),
+        ("PUT", "/api/v1/items/s1"): (200, {"data": {"item": {**sub_json, "id": "s2"}}}),
+        ("GET", "/api/v1/items/s2/relationships"): (200, {"data": {"relationships": []}}),
     })
     controller.refresh_status_bar()
     pump(100)
@@ -269,9 +296,12 @@ def run() -> bool:
             QtCore.QTimer.singleShot(100, drive_push)
             return
         d = dlgs[0]
-        seen_rows.extend([d._table.item(i, c).text() for c in range(1, 6)] for i in range(d._table.rowCount()))
+        for i in range(d._tree.topLevelItemCount()):
+            node = d._tree.topLevelItem(i)
+            for it in [node] + [node.child(k) for k in range(node.childCount())]:
+                seen_rows.append([it.text(c) for c in range(5)])
         d.grab().save(os.path.join(LOG_DIR, "push_dialog.png"))
-        assert d._push_btn.text() == "Push 1 change", d._push_btn.text()
+        assert d._push_btn.text() == "Push 3 changes", d._push_btn.text()
         d._push_btn.click()
 
     box_timer.start(100)
@@ -279,10 +309,22 @@ def run() -> bool:
     controller.cmd_push()
     pump(300)
     box_timer.stop()
-    assert seen_rows == [["Left out", "", "SmokeOther", "", "1"], ["Add", "PN-SMOKE-1", "Smoke", "", "3"],
-                         ["Remove", "PN-GLUE", "Glue", "1", ""]], seen_rows
-    assert any("1 added" in t and "1 component was left out" in t for t in seen_boxes), seen_boxes
-    log("push ok (preview, write, summary)")
+    assert seen_rows == [["", "PN-ASM", "Assembly", "", ""],
+                         ["Left out", "", "SmokeOther", "", "1"], ["Add", "PN-SMOKE-1", "Smoke", "", "3"],
+                         ["Add", "PN-SUB", "Sub", "", "1"], ["Remove", "PN-GLUE", "Glue", "1", ""],
+                         ["", "PN-SUB", "Sub", "", ""], ["Add", "PN-SMOKE-1", "Smoke", "", "1"]], seen_rows
+    assert any("BOM of PN-ASM: 1 added" in t and "BOM of PN-SUB: 1 added" in t and "1 component was left out" in t
+               for t in seen_boxes), seen_boxes
+    assert App.ActiveDocument.Name == "SmokeAsm" and not documents.is_modified(asm_doc)
+    wb.suppress_close_prompt = True
+    App.closeDocument("SmokeAsm")
+    App.closeDocument("SmokeSub")
+    pump(500)  # FreeCAD finishes closing from the event loop, by name: it would take a reopened one along
+    assert controller._links.read(App.openDocument(sub_path)).item_id == "s2"  # saved, although it was partial
+    App.closeDocument("SmokeSub")
+    pump(500)
+    wb.suppress_close_prompt = False
+    log("push ok (tree preview, writes, summary, sub-assembly saved)")
     httpd.shutdown()
     controller._config.config.cascadia_url = "http://127.0.0.1:9"
 
@@ -323,8 +365,8 @@ def run() -> bool:
         ("EcoGuide", lambda: EcoGuideDialog(c._api, c._logger, "d-1", "PN-SMOKE")),
         ("CheckIn", lambda: CheckInDialog("PN-SMOKE · change branch\nFile: SmokePart.FCStd", True, True, True)),
         ("SyncProps", lambda: SyncPropertiesDialog("PN-SMOKE — Smoke", rows)),
-        ("Push (blocked)", lambda: PushDialog(BomPlan(item=item, rows=[BomRow("add", "Smoke", selected=True)],
-                                                      blocked_reason="Check out PN-SMOKE to push its BOM."), [], False)),
+        ("Push (blocked)", lambda: PushDialog([BomPlan(item=item, rows=[BomRow("add", "Smoke", selected=True)],
+                                                       blocked_reason="Check out PN-SMOKE to push its BOM.")], [], False)),
         ("Status", lambda: StatusDialog(c._api, resolved)),
         ("TextPrompt", lambda: TextPromptDialog("New Workspace", "Workspace name:")),
     ]

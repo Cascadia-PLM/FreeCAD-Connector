@@ -5,7 +5,8 @@
 
 Creates its own program and design, then drives New Part-style creates, Push on
 main, Push on a change order branch (main's BOM must not move), Check In with
-the CAD structure, and the STEP's source link. Prints PUSH CHECK OK.
+the CAD structure, the STEP's source link, and a whole-tree Push whose
+sub-assembly is on the branch too. Prints PUSH CHECK OK.
 """
 import os
 import sys
@@ -16,10 +17,10 @@ sys.path.insert(0, os.path.join(os.getcwd(), "Cascadia"))
 
 import FreeCAD as App  # noqa: E402
 
-from cascadia_plm.freecad_bridge import assembly_reader, export  # noqa: E402
+from cascadia_plm.freecad_bridge import assembly_reader, documents, export  # noqa: E402
 from cascadia_plm.freecad_bridge.document_link_service import DocumentLinkService  # noqa: E402
 from cascadia_plm.plm.assembly import build_structure_snapshot  # noqa: E402
-from cascadia_plm.plm.bom_push import BomPush  # noqa: E402
+from cascadia_plm.plm.bom_push import BomPush, PushSource  # noqa: E402
 from cascadia_plm.plm.cancellation import NONE  # noqa: E402
 from cascadia_plm.plm.client import CascadiaApiClient  # noqa: E402
 from cascadia_plm.plm.config_manager import ConfigManager  # noqa: E402
@@ -76,7 +77,7 @@ def document(name, item=None, branch_id=None, assembly=False):
 
 def place(asm_doc, doc, count=0):
     obj = asm_doc.Assembly.newObject("App::Link", "Link")
-    obj.LinkedObject = doc.Box
+    obj.LinkedObject = doc.getObject("Assembly") or doc.Box
     if count:
         obj.ElementCount = count
     asm_doc.recompute()
@@ -151,4 +152,36 @@ step("Push can resend the structure while the file is current")
 again = push.plan(done.updated_link, reader.read(top), True)
 assert {r.action for r in again.rows} == {"same"}, actions(again)
 step("a second push has nothing to change")
+
+# --- whole tree: the sub-assembly is reopened partially, as FreeCAD does ------
+link = done.updated_link
+sub_i = create("sub", link.branch_id)
+sub = document("sub", sub_i, link.branch_id, assembly=True)
+sub.addObject("Part::Box", "Loose")  # nothing links to it, so the reopened document lacks it
+place(sub, bolt, 2)
+place(sub, cover)
+place(top, sub, 2)
+paths = top.FileName, sub.FileName
+sub_link = flows.check_out(links.read(sub), sub.FileName, link.branch_id, None).link
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+top = App.openDocument(paths[0])
+sub = documents.find_document_by_path(paths[1])
+assert documents.is_partial(sub)
+sub = documents.load_fully(sub)
+assert sub is not None
+sources = [PushSource(link, reader.read(top), True), PushSource(sub_link, reader.read(sub), True)]
+plans = push.plan_tree(sources)
+assert [p.blocked_reason for p in plans] == [None, None], plans
+assert [r for r in actions(plans[0]) if r[0] != "same"] == [("add", "sub")], actions(plans[0])
+assert actions(plans[1]) == [("add", "bolt"), ("add", "cover")], actions(plans[1])
+push.execute_tree(plans)
+assert not any(p.result.failures for p in plans), [p.result.failures for p in plans]
+assert bom(plans[1].result.item.id) == {"bolt": 2, "cover": 1}, bom(plans[1].result.item.id)
+assert bom(plans[0].result.item.id) == {"bolt": 4, "plate": 3, "cover": 1, "sub": 2}, bom(plans[0].result.item.id)
+assert bom(asm_i.id) == {"bolt": 4, "plate": 1, "glue": 1}, ("main moved", bom(asm_i.id))
+for source, plan in zip(sources, plans):
+    source.link.item_id = plan.result.item.id
+assert all(p.in_sync for p in push.plan_tree(sources)), [actions(p) for p in push.plan_tree(sources)]
+step("a tree push writes both BOMs on the branch, and a second one has nothing to change")
 print("PUSH CHECK OK")

@@ -8,7 +8,7 @@ import pytest
 
 from cascadia_plm.plm.assembly import (BROKEN, EXTERNAL, LOCAL, AssemblyTree, CadComponent, build_structure_snapshot,
                                        flatten_components)
-from cascadia_plm.plm.bom_push import ADD, CHANGE, CONFLICT, REMOVE, SAME, UNAVAILABLE, UNLINKED, BomPush
+from cascadia_plm.plm.bom_push import ADD, CHANGE, CONFLICT, REMOVE, SAME, UNAVAILABLE, UNLINKED, BomPush, PushSource
 from cascadia_plm.plm.document_link import DocumentLink
 from cascadia_plm.plm.models import (AtContextResponse, BatchRelationshipResponse, BomLine, CascadiaApiError,
                                      CascadiaItem, EditContext)
@@ -56,6 +56,9 @@ class FakeApi:
         if id not in self.items:
             raise CascadiaApiError(404, "RESOURCE_NOT_FOUND", id)
         return self.items[id]
+
+    def search_items(self, query, limit=10, ct=None):
+        return []
 
     def get_edit_context(self, id, ct=None):
         return self.context
@@ -258,3 +261,98 @@ def test_large_boms_are_added_in_batches_with_running_find_numbers(api, push):
     creates = [c for c in api.calls if c[0] == "create"]
     assert [len(c[1]) for c in creates] == [500, 1]
     assert [l[3] for c in creates for l in c[1]] == list(range(1, 502))
+
+
+# ---- whole tree ----------------------------------------------------------
+
+
+def source(id, *components, branch=None, mine=False, problem=None):
+    link = DocumentLink(item_id=id, master_id="m-" + id, item_number="PN-" + id, design_id="d1", branch_id=branch)
+    return PushSource(link, AssemblyTree(file_path=f"C:\\ws\\{id}.FCStd", components=list(components)), mine, problem)
+
+
+@pytest.fixture
+def sub(api):
+    api.items["sub"] = item("sub")
+    api.lines["sub"] = []
+
+
+def test_tree_push_writes_each_bom_on_its_own_item_subassemblies_first(api, push, sub):
+    plans = push.plan_tree([source("asm", ext("sub", 2, "sub", children=[ext("bolt", 4, "bolt")])),
+                            source("sub", ext("bolt", 4, "bolt"))])
+    push.execute_tree(plans)
+    assert [c[1] for c in api.writes()] == [[("sub", "bolt", Decimal(4), 1)], [("asm", "sub", Decimal(2), 1)]]
+    assert [p.result.added for p in plans] == [1, 1]
+
+
+def test_shared_components_are_looked_up_once(api, push, sub):
+    push.plan_tree([source("asm", ext("bolt", 1, "bolt")), source("sub", ext("bolt", 4, "bolt"))])
+    assert len([c for c in api.calls if c[0] == "at"]) == 1
+
+
+def test_one_resolution_cache_still_catches_an_assembly_inside_itself(push, sub):
+    top, inner = push.plan_tree([source("asm", ext("sub", 1, "sub")), source("sub", ext("sub2", 1, "sub"))])
+    assert [r.action for r in top.rows] == [ADD] and [r.action for r in inner.rows] == [UNAVAILABLE]
+
+
+def test_a_subassembly_that_cannot_be_pushed_does_not_stop_the_rest(api, push, sub):
+    api.items["low"], api.lines["low"] = item("low"), []
+    plans = push.plan_tree([source("asm", ext("sub", 1, "sub")), source("sub", ext("bolt", 1, "bolt"), branch="b1"),
+                            source("low", ext("bolt", 1, "bolt"), problem="half loaded"),
+                            source("gone", ext("bolt", 1, "bolt"))])
+    assert [bool(p.blocked_reason) for p in plans] == [False, True, True, True]
+    push.execute_tree(plans)
+    assert [c[1][0][0] for c in api.writes()] == ["asm"]
+
+
+def test_a_problem_with_the_assembly_itself_is_raised(push):
+    with pytest.raises(CascadiaApiError):
+        push.plan_tree([source("gone", ext("bolt", 1, "bolt"))])
+
+
+def test_two_files_of_one_item_do_not_overwrite_each_others_bom(api, push, sub):
+    copy = source("sub", ext("plate", 1, "plate"))
+    copy.tree.file_path = "C:\\ws\\sub-copy.FCStd"
+    plans = push.plan_tree([source("asm", ext("plate", 1, "plate")), source("sub", ext("bolt", 1, "bolt")), copy])
+    assert plans[0].blocked_reason is None
+    assert all("sub-copy.FCStd, sub.FCStd" in p.blocked_reason for p in plans[1:])
+
+
+@pytest.mark.parametrize("parent_branch,named", [("b1", "copy"), (None, "sub")])
+def test_a_new_row_is_named_only_on_its_own_branch(api, push, sub, parent_branch, named):
+    plans = push.plan_tree([source("asm", ext("sub", 1, "sub"), branch=parent_branch, mine=True),
+                            source("sub", ext("bolt", 1, "bolt"), branch="b1", mine=True)])
+    save = api.update_item
+
+    def update_item(id, *args):
+        api.save_makes_copy = id == "sub"
+        return save(id, *args)
+
+    api.update_item = update_item
+    push.execute_tree(plans)
+    assert api.writes()[-1][1][0][:2] == ("asm", named)
+
+
+def test_what_was_written_is_known_after_the_server_goes_away(api, push, sub):
+    api.save_makes_copy = True
+    line = api.line("plate", 2)
+    plans = push.plan_tree([source("asm", ext("plate", 3, "plate")),
+                            source("sub", ext("bolt", 1, "bolt"), branch="b1", mine=True)])
+    api.refuse[line.id] = CascadiaApiError(503, "UNREACHABLE", "down")
+    with pytest.raises(CascadiaApiError):
+        push.execute_tree(plans)
+    assert plans[1].result.item.id == "copy" and plans[1].result.added == 1
+
+
+def test_a_changed_bom_skips_only_that_assembly(api, push, sub):
+    plans = push.plan_tree([source("asm", ext("plate", 1, "plate")), source("sub", ext("bolt", 1, "bolt"))])
+    api.line("glue", 1, row="sub")
+    push.execute_tree(plans)
+    assert plans[1].result.failures and plans[0].result.added == 1
+
+
+def test_nothing_ticked_still_reports_the_item_for_its_structure(push):
+    plans = push.plan_tree([source("asm", ext("bolt", 1, "bolt"))])
+    plans[0].rows[0].selected = False
+    push.execute_tree(plans)
+    assert plans[0].result.item.id == "asm" and plans[0].result.added == 0

@@ -190,6 +190,27 @@ check(reader.read(top))
 snapshot = build_structure_snapshot(reader.read(top), cad_system(), "test")
 assert snapshot["cadSystem"].startswith("FreeCAD 1") and len(snapshot["rows"]) >= 6
 
+# ---- a sub-assembly is loaded partially: no save, and unlinked objects missing ----
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+sub = App.openDocument(os.path.join(adir, "sub.FCStd"))
+sub.addObject("Part::Box", "Loose")
+sub.save()
+App.closeDocument("sub")
+top = App.openDocument(top_path)
+sub = App.getDocument("sub")
+assert documents.is_partial(sub) and sub.getObject("Loose") is None
+assert not documents.save(sub), "FreeCAD skips this save silently; it must not read as done"
+sub = documents.load_fully(sub)
+assert sub is not None and not documents.is_partial(sub) and sub.getObject("Loose") is not None
+assert App.ActiveDocument.Name == top.Name
+check(reader.read(top))  # the links into it survived
+links.write(sub, DocumentLink(item_id="i-sub", item_number="PN-sub"))
+assert documents.save(sub)
+App.closeDocument(top.Name)
+App.closeDocument("sub")
+assert links.read(App.openDocument(os.path.join(adir, "sub.FCStd"))).item_number == "PN-sub"
+
 for name in list(App.listDocuments()):
     App.closeDocument(name)
 os.remove(os.path.join(adir, "plate.FCStd"))

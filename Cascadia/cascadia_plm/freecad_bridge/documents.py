@@ -6,8 +6,9 @@ loaded; ``reload`` then pulls the new bytes in via ``Document.restore()``.
 """
 from __future__ import annotations
 
+import contextlib
 import os
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
 import FreeCAD as App
 
@@ -66,12 +67,53 @@ def is_modified(doc) -> bool:
         return False
 
 
+def is_partial(doc) -> bool:
+    """Loaded only as far as another document's links need it: objects nothing
+    links to are missing, and FreeCAD will not save it."""
+    return bool(getattr(doc, "Partial", False))
+
+
+@contextlib.contextmanager
+def unmodified_stay_so() -> Iterator[None]:
+    """Reopening or saving a document marks the ones linking to it as
+    modified, though nothing in them changed: undo that."""
+    clean = [n for n, d in App.listDocuments().items() if gui_up() and not is_modified(d)]
+    try:
+        yield
+    finally:
+        for name in clean:
+            if name in App.listDocuments():
+                set_modified(App.getDocument(name), False)
+
+
+def load_fully(doc):
+    """The same document with everything in it, or None when that is not
+    possible. FreeCAD closes and reopens a partial document (links into it
+    survive; ``doc`` itself does not), announces that as a close, changes the
+    active document, and marks the documents linking to it as modified - the
+    last two are put back here."""
+    if not is_partial(doc):
+        return doc
+    if gui_up() and is_modified(doc):
+        return None  # reopening would throw those edits away
+    active = App.ActiveDocument.Name if App.ActiveDocument is not None else None
+    try:
+        with unmodified_stay_so():
+            full = App.openDocument(doc.FileName, True)  # hidden: no window for it
+    except Exception:  # noqa: BLE001
+        full = None
+    if active and active in App.listDocuments():
+        activate(App.getDocument(active))
+    return full if full is not None and not is_partial(full) else None
+
+
 def save(doc) -> bool:
     """Save in place (document must have a FileName). Returns True on success."""
-    if not doc_path(doc):
+    if not doc_path(doc) or is_partial(doc):  # FreeCAD skips a partial document without an error
         return False
     try:
         doc.save()
+        set_modified(doc, False)  # FreeCAD leaves the flag as it was
         return True
     except Exception:  # noqa: BLE001
         return False

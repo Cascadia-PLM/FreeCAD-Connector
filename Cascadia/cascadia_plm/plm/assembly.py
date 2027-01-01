@@ -59,6 +59,10 @@ class AssemblyTree:
     components: List[CadComponent] = field(default_factory=list)
 
     @property
+    def file_name(self) -> str:
+        return os.path.basename(self.file_path)
+
+    @property
     def broken(self) -> List[CadComponent]:
         """Unloadable links that would make this assembly's own counts wrong.
         One inside a sub-assembly does not: that BOM belongs to the
