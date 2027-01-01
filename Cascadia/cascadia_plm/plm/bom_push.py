@@ -54,6 +54,22 @@ BATCH_SIZE = 500
 
 
 @dataclass
+class NewItem:
+    """The item a component without one could get. One object per component
+    document, shared by every row (in any assembly) that uses it. Never created
+    unless the user asks for it."""
+
+    key: str
+    file_path: str
+    name: str
+    problem: str = ""  # why it cannot be created now
+    selected: bool = False
+    part_type: str = "Manufacture"
+    item: Optional[CascadiaItem] = None  # set once created
+    branch_id: Optional[str] = None      # where it was created; None = main
+
+
+@dataclass
 class BomRow:
     action: str
     label: str = ""
@@ -65,6 +81,7 @@ class BomRow:
     selected: bool = False
     target_id: Optional[str] = None  # ADD: the child version to name
     line: Optional[BomLine] = None   # CHANGE / REMOVE
+    new_item: Optional[NewItem] = None  # UNLINKED
 
     @property
     def writable(self) -> bool:
@@ -116,7 +133,7 @@ class PushSource:
     problem: Optional[str] = None  # why its component counts cannot be trusted
 
 
-def _is_fatal(ex: CascadiaApiError) -> bool:
+def is_fatal(ex: CascadiaApiError) -> bool:
     """Nothing after this can work either."""
     return ex.is_auth_failure or ex.code in ("UNREACHABLE", "TIMEOUT")
 
@@ -156,11 +173,36 @@ class BomPush:
             try:
                 plans.append(self.plan(source.link, source.tree, source.checked_out_by_me, step, ct, seen))
             except CascadiaApiError as ex:
-                if n == 0 or _is_fatal(ex):
+                if n == 0 or is_fatal(ex):
                     raise
                 plans.append(BomPlan(link=source.link, blocked_reason=ex.message))
         self._block_shared_items(sources, plans)
+        shared: Dict[str, NewItem] = {}
+        for plan in plans:
+            for row in plan.rows:
+                if row.new_item is not None:
+                    row.new_item = shared.setdefault(row.new_item.key, row.new_item)
         return plans
+
+    @staticmethod
+    def use_new_items(plans: List[BomPlan]) -> List[str]:
+        """Turn the rows of components that now have an item into BOM lines to
+        add. Returns what could not be: an item made on one branch does not
+        exist for an assembly on another."""
+        problems = []
+        for plan in plans:
+            for row in plan.rows:
+                new = row.new_item
+                if row.action != UNLINKED or new is None or new.item is None or plan.blocked_reason:
+                    continue
+                row.item_number, row.name = new.item.item_number, new.item.name
+                if new.branch_id is None or new.branch_id == plan.link.branch_id:
+                    row.action, row.selected, row.target_id, row.note = ADD, True, new.item.id, ""
+                else:
+                    row.action, row.note = UNAVAILABLE, "It was created on another branch."
+                    problems.append(f"{new.item.item_number} is not on the BOM of {plan.link.item_number}, "
+                                    "which is on another branch.")
+        return problems
 
     @staticmethod
     def _block_shared_items(sources: List[PushSource], plans: List[BomPlan]) -> None:
@@ -187,7 +229,7 @@ class BomPush:
             try:
                 self.execute(plan, progress, ct)
             except CascadiaApiError as ex:
-                if _is_fatal(ex):
+                if is_fatal(ex):
                     raise
                 self._logger.warning(f"BOM of {plan.title}: {ex.code} {ex.message}")
                 assert plan.result is not None
@@ -232,7 +274,8 @@ class BomPush:
             report(progress, f"Resolving components… ({i} of {len(components)})")
             if c.link is None:
                 plan.rows.append(BomRow(UNLINKED, label=c.label, cad_quantity=c.quantity,
-                                        note="Not in Cascadia yet. Open it and use New Part or Link."))
+                                        note="Not in Cascadia yet. Tick it to create its item, or use Link.",
+                                        new_item=NewItem(c.key, c.file_path, c.label) if c.file_path else None))
                 continue
             child, problem = self._resolve_component(c.link, link, item, ct, {} if seen is None else seen)
             if child is None:
@@ -367,7 +410,7 @@ class BomPush:
         return result
 
     def _note_failure(self, result: PushResult, row: BomRow, ex: CascadiaApiError) -> None:
-        if _is_fatal(ex):
+        if is_fatal(ex):
             raise ex
         self._logger.warning(f"BOM {row.action} {row.item_number}: {ex.code} {ex.message}")
         result.failures.append(f"{row.item_number or row.label}: {ex.message}")

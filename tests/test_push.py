@@ -7,11 +7,11 @@ from decimal import Decimal
 import pytest
 
 from cascadia_plm.plm.assembly import (BROKEN, EXTERNAL, LOCAL, AssemblyTree, CadComponent, build_structure_snapshot,
-                                       flatten_components)
+                                       flatten_components, set_link)
 from cascadia_plm.plm.bom_push import ADD, CHANGE, CONFLICT, REMOVE, SAME, UNAVAILABLE, UNLINKED, BomPush, PushSource
 from cascadia_plm.plm.document_link import DocumentLink
 from cascadia_plm.plm.models import (AtContextResponse, BatchRelationshipResponse, BomLine, CascadiaApiError,
-                                     CascadiaItem, EditContext)
+                                     CascadiaItem, CheckoutResponse, EditContext, FilesResponse)
 from cascadia_plm.plm.pdm_workflows import PdmWorkflows
 
 
@@ -356,3 +356,63 @@ def test_nothing_ticked_still_reports_the_item_for_its_structure(push):
     plans[0].rows[0].selected = False
     push.execute_tree(plans)
     assert plans[0].result.item.id == "asm" and plans[0].result.added == 0
+
+
+# ---- creating items for components without one -----------------------------
+
+
+def test_nothing_is_created_or_added_for_an_unlinked_component_by_default(api, push):
+    plans = push.plan_tree([source("asm", ext("cover", 2))])
+    new = plans[0].rows[0].new_item
+    assert (new.selected, new.item, new.name) == (False, None, "cover")
+    assert push.use_new_items(plans) == []
+    push.execute_tree(plans)
+    assert api.writes() == []
+
+
+def test_a_created_item_goes_on_every_bom_that_uses_the_component(api, push, sub):
+    plans = push.plan_tree([source("asm", ext("cover", 2)), source("sub", ext("cover", 5))])
+    new = plans[0].rows[0].new_item
+    assert plans[1].rows[0].new_item is new
+    new.item = api.items["cover"] = item("cover")
+    assert push.use_new_items(plans) == []
+    push.execute_tree(plans)
+    assert [c[1] for c in api.writes()] == [[("sub", "cover", Decimal(5), 1)], [("asm", "cover", Decimal(2), 1)]]
+
+
+def test_an_item_made_on_a_branch_is_not_added_to_an_assembly_elsewhere(api, push, sub):
+    plans = push.plan_tree([source("asm", ext("cover", 2), branch="b1", mine=True), source("sub", ext("cover", 5))])
+    new = plans[0].rows[0].new_item
+    new.item, new.branch_id = item("cover"), "b1"
+    assert push.use_new_items(plans) == ["PN-cover is not on the BOM of PN-sub, which is on another branch."]
+    assert [p.rows[0].action for p in plans] == [ADD, UNAVAILABLE]
+
+
+def test_the_structure_names_an_item_created_after_the_tree_was_read():
+    t = tree(ext("cover"), local("frame", 1, [ext("cover")]))
+    set_link(t.components, t.components[0].key, DocumentLink(item_id="x", item_number="PN-9"))
+    rows = build_structure_snapshot(t, "FreeCAD", "gen")["rows"]
+    assert [r.get("itemNumber") for r in rows] == ["PN-9", None, "PN-9"]
+
+
+@pytest.mark.parametrize("branch,expected", [(None, ["upload"]), ("b1", ["checkout", "upload", "checkin"])])
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_new_part_is_held_on_its_branch_only_while_its_files_go_up(push, api, branch, expected, refused):
+    calls = []
+
+    def upload(*args):
+        calls.append("upload")
+        if refused:
+            raise CascadiaApiError(413, "FILE_TOO_LARGE", "no")
+        return FilesResponse()
+
+    api.checkout_item = lambda *a: calls.append("checkout") or CheckoutResponse()
+    api.checkin_item = lambda *a: calls.append("checkin")
+    api.upload_files = upload
+    args = (item("new"), branch, "x.FCStd", True, None, None, None, "standard")
+    if refused:
+        with pytest.raises(CascadiaApiError):
+            push._workflows.upload_new_part(*args)
+    else:
+        push._workflows.upload_new_part(*args)
+    assert calls == expected

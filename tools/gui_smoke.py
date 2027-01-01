@@ -143,15 +143,18 @@ def run() -> bool:
                                                               "message": "Database operation failed"}}),
     }
 
+    sent_json = []
+
     class _Stub(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def _handle(self):
             n = int(self.headers.get("Content-Length") or 0)
-            if n:
-                self.rfile.read(n)
+            body = self.rfile.read(n) if n else b""
             path = self.path.split("?", 1)[0]
+            if (self.headers.get("Content-Type") or "").startswith("application/json"):
+                sent_json.append((self.command, path, json.loads(body or b"{}")))
             status, payload = ROUTES.get((self.command, path), (404, {"error": {"code": "NOT_FOUND", "message": path}}))
             body = json.dumps(payload).encode()
             self.send_response(status)
@@ -310,7 +313,7 @@ def run() -> bool:
     pump(300)
     box_timer.stop()
     assert seen_rows == [["", "PN-ASM", "Assembly", "", ""],
-                         ["Left out", "", "SmokeOther", "", "1"], ["Add", "PN-SMOKE-1", "Smoke", "", "3"],
+                         ["Create item", "", "SmokeOther", "", "1"], ["Add", "PN-SMOKE-1", "Smoke", "", "3"],
                          ["Add", "PN-SUB", "Sub", "", "1"], ["Remove", "PN-GLUE", "Glue", "1", ""],
                          ["", "PN-SUB", "Sub", "", ""], ["Add", "PN-SMOKE-1", "Smoke", "", "1"]], seen_rows
     assert any("BOM of PN-ASM: 1 added" in t and "BOM of PN-SUB: 1 added" in t and "1 component was left out" in t
@@ -323,8 +326,61 @@ def run() -> bool:
     assert controller._links.read(App.openDocument(sub_path)).item_id == "s2"  # saved, although it was partial
     App.closeDocument("SmokeSub")
     pump(500)
-    wb.suppress_close_prompt = False
     log("push ok (tree preview, writes, summary, sub-assembly saved)")
+
+    # Again, now ticking the component without an item: it is created, uploaded, linked and added.
+    other_json = {"id": "o1", "masterId": "mo1", "itemNumber": "PN-OTHER", "name": "SmokeOther", "designId": "d1",
+                  "revision": "-", "state": "Draft", "itemType": "Part"}
+    ROUTES.update({
+        ("GET", "/api/v1/items/s2"): (200, {"data": {"item": {**sub_json, "id": "s2"}}}),
+        ("GET", "/api/v1/items/s2/at-context"): (200, {"data": {"item": {**sub_json, "id": "s2"},
+                                                               "existsAtContext": True}}),
+        ("PUT", "/api/v1/items/s2"): (200, {"data": {"item": {**sub_json, "id": "s2"}}}),
+        ("POST", "/api/v1/items"): (201, {"data": {"item": other_json}}),
+        ("POST", "/api/v1/items/o1/files/upload"): (201, {"data": {"files": [
+            {"id": "f9", "fileName": "SmokeOther.FCStd", "isLatestVersion": True, "fileVersion": 1}]}}),
+    })
+    assert documents.save(other)
+    asm_doc = App.openDocument(asm_path)
+    documents._activate(asm_doc)
+    wb.suppress_close_prompt = False
+    sent_json.clear()
+    seen_boxes.clear()
+
+    def drive_create():
+        dlgs = [w for w in app.topLevelWidgets() if type(w).__name__ == "PushDialog" and w.isVisible()]
+        if not dlgs or dlgs[0]._place.count() != 1 + len(dlgs[0]._designs):
+            QtCore.QTimer.singleShot(100, drive_create)
+            return
+        d = dlgs[0]
+        cell, row = next((c, r) for c, r in d._cells if r.new_item is not None)
+        assert cell.checkState(0) == QtCore.Qt.CheckState.Unchecked and not d._place.isEnabled()
+        cell.setCheckState(0, QtCore.Qt.CheckState.Checked)
+        picker = d._types[row.new_item.key][0]
+        assert picker.isEnabled() and d._place.isEnabled()
+        picker.setCurrentText("Purchase")
+        d.grab().save(os.path.join(LOG_DIR, "push_create_dialog.png"))
+        seen_rows.append(d._push_btn.text())
+        d._push_btn.click()
+
+    box_timer.start(100)
+    QtCore.QTimer.singleShot(300, drive_create)
+    controller.cmd_push()
+    pump(300)
+    box_timer.stop()
+    assert seen_rows[-1].startswith("Create 1 item and push "), seen_rows[-1]
+    created = [b for m, p, b in sent_json if (m, p) == ("POST", "/api/v1/items")]
+    assert len(created) == 1 and created[0]["partType"] == "Purchase" and created[0]["designId"] == "d1", created
+    added = [r["targetId"] for m, p, b in sent_json if p.endswith("/batch-create") for r in b["relationships"]]
+    assert "o1" in added, added
+    assert any("Created PN-OTHER" in t and "left out" not in t for t in seen_boxes), seen_boxes
+    assert controller._links.read(App.getDocument("SmokeOther")).item_number == "PN-OTHER"
+    log("push ok (creates an item on request, links its file, adds it to the BOM)")
+    wb.suppress_close_prompt = True
+    App.closeDocument("SmokeAsm")
+    App.closeDocument("SmokeSub")
+    pump(500)
+    wb.suppress_close_prompt = False
     httpd.shutdown()
     controller._config.config.cascadia_url = "http://127.0.0.1:9"
 

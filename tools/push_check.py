@@ -184,4 +184,20 @@ for source, plan in zip(sources, plans):
     source.link.item_id = plan.result.item.id
 assert all(p.in_sync for p in push.plan_tree(sources)), [actions(p) for p in push.plan_tree(sources)]
 step("a tree push writes both BOMs on the branch, and a second one has nothing to change")
+
+# --- a component without an item: created on request, then added ---------------
+nut = document("nut")
+place(top, nut, 6)
+sources[0].tree = reader.read(top)
+plans = push.plan_tree(sources)
+new = next(r.new_item for r in plans[0].rows if r.action == "unlinked")
+new.item = api.create_item(CreateItemRequest(name=new.name, design_id=D, branch_id=link.branch_id,
+                                             commit_message="push check", part_type="Purchase"))
+new.branch_id = link.branch_id
+flows.upload_new_part(new.item, new.branch_id, new.file_path, True, None, None, None, "standard")
+assert push.use_new_items(plans) == []
+push.execute_tree(plans)
+assert not any(p.result.failures for p in plans), [p.result.failures for p in plans]
+assert bom(plans[0].result.item.id)["nut"] == 6 and "nut" not in bom(asm_i.id)
+step("a component without an item gets one on the branch, with its file, and its BOM line")
 print("PUSH CHECK OK")

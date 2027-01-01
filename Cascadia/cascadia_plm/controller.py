@@ -8,6 +8,7 @@ thread).
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,10 +18,10 @@ from . import config as cfg
 from .freecad_bridge import assembly_reader, documents, export
 from .freecad_bridge.document_link_service import DocumentLinkService
 from .freecad_bridge.metadata_extractor import MetadataExtractor
-from .plm.assembly import AssemblyTree, build_structure_snapshot, flatten_components
-from .plm.bom_push import UNAVAILABLE, UNLINKED, BomPlan, BomPush, PushSource
+from .plm.assembly import AssemblyTree, build_structure_snapshot, flatten_components, set_link
+from .plm.bom_push import UNAVAILABLE, UNLINKED, BomPlan, BomPush, NewItem, PushSource, is_fatal
 from .plm.cancellation import CancellationToken
-from .plm.client import CascadiaApiClient, UploadSpec
+from .plm.client import CascadiaApiClient
 from .plm.config_manager import ConfigManager
 from .plm.context_catalog import ContextCatalog
 from .plm.credential_store import CredentialStore
@@ -29,7 +30,7 @@ from .plm.file_manager import FileManager
 from .plm.logger import Logger
 from .plm.models import (CascadiaApiError, CascadiaItem, CreateItemRequest, EditContext,
                          is_working_revision)
-from .plm.pdm_workflows import CheckInOptions, PdmWorkflows, is_native_file
+from .plm.pdm_workflows import CheckInOptions, PdmWorkflows
 from .plm import property_sync as ps
 
 
@@ -42,6 +43,17 @@ class _PushTarget:
     source: PushSource
     was_dirty: bool = False
     in_sync_with_vault: bool = False
+    structure: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class _NewPart:
+    """A component document whose item Push is asked to create."""
+
+    new: NewItem
+    doc: Any
+    request: Optional[CreateItemRequest] = None
+    step_path: Optional[str] = None
     structure: Optional[Dict[str, Any]] = None
 
 
@@ -349,33 +361,9 @@ class PlmController:
         def work(progress, ct: CancellationToken):
             progress("Creating item…")
             created = self._api.create_item(request, ct)
-            convert_job_id = None
-            warning = None
-            native_file_id = None
-            if upload_file:
-                progress("Uploading FreeCAD file…")
-                specs = [UploadSpec(local_path, "Native FreeCAD file")]
-                if png_path:
-                    specs.append(UploadSpec(png_path, is_thumbnail=True))
-                uploaded = self._api.upload_files(created.id, branch_id, specs, ct)
-                native_file_id = next((f.id for f in uploaded.files if is_native_file(f.display_name)), None)
-                if structure and native_file_id:
-                    self._workflows.send_structure(native_file_id, structure, ct)
-            # The web-viewer derivative is best-effort, exactly as in Check In:
-            # the item and its native file already exist server-side, so a
-            # failure here (e.g. the conversion queue being down) must not
-            # abort the command and leave the document unlinked.
-            if step_path:
-                try:
-                    progress("Uploading STEP for the web viewer…")
-                    step_upload = self._api.upload_files(
-                        created.id, branch_id, [UploadSpec(step_path, "STEP derivative (auto-exported)",
-                                                           derivative_source_file_id=native_file_id)], ct)
-                    if step_upload.files:
-                        convert_job_id = self._api.convert_file(step_upload.files[0].id, mesh_quality, ct).job_id
-                except CascadiaApiError as ex:
-                    self._logger.warning(f"STEP upload/convert failed (non-fatal): {ex.code} {ex.message}")
-                    warning = f"3D viewer conversion could not be queued ({ex.message}) — the item and file are saved."
+            convert_job_id, warning = self._workflows.upload_new_part(
+                created, branch_id, local_path, upload_file, step_path, png_path, structure, mesh_quality,
+                progress, ct)
             return created, convert_job_id, warning
 
         outcome = self._run_with_progress("New Part", work)
@@ -383,26 +371,37 @@ class PlmController:
             return
         created, convert_job_id, warning = outcome.result
 
-        link = DocumentLink(item_id=created.id, master_id=created.master_id, item_number=created.item_number,
-                            revision=created.revision, state=created.state, design_id=design.id, branch_id=branch_id)
-        self._links.write(doc, link)
-        self._write_display_props(doc, created, eco_number=target.change_order_number if on_branch else None)
-        self._save_doc_silently(doc)
-
-        entry = self._files.get_or_create_entry(local_path)
-        entry.item_id = created.id
-        entry.master_id = created.master_id
-        entry.item_number = created.item_number
-        entry.design_id = design.id
-        entry.branch_id = branch_id
-        self._files.update_entry(entry)
-        self._files.refresh_local_hash(local_path)
+        self._link_new_item(doc, local_path, created, design.id, branch_id,
+                            target.change_order_number if on_branch else None)
 
         self._config.remember_design_use(design.id)
         if convert_job_id:
             self._watch_convert_job(convert_job_id, created.item_number)
         self.refresh_status_bar()
         qt.info(f"Created {created.item_number} — {created.name}." + (chr(10) * 2 + warning if warning else ""))
+
+    def _link_new_item(self, doc, path: str, created: CascadiaItem, design_id: str, branch_id: Optional[str],
+                       eco_number: Optional[str]) -> DocumentLink:
+        """A document's item was just created: write the link into the file and the cache."""
+        link = self._new_link(created, design_id, branch_id)
+        self._links.write(doc, link)
+        self._write_display_props(doc, created, eco_number=eco_number)
+        self._save_doc_silently(doc)
+
+        entry = self._files.get_or_create_entry(path)
+        entry.item_id = created.id
+        entry.master_id = created.master_id
+        entry.item_number = created.item_number
+        entry.design_id = design_id
+        entry.branch_id = branch_id
+        self._files.update_entry(entry)
+        self._files.refresh_local_hash(path)
+        return link
+
+    @staticmethod
+    def _new_link(created: CascadiaItem, design_id: str, branch_id: Optional[str]) -> DocumentLink:
+        return DocumentLink(item_id=created.id, master_id=created.master_id, item_number=created.item_number,
+                            revision=created.revision, state=created.state, design_id=design_id, branch_id=branch_id)
 
     def cmd_link(self) -> None:
         from .gui import qt
@@ -845,13 +844,45 @@ class PlmController:
         for target, plan in zip(targets, plans):
             if target.in_sync_with_vault and not plan.blocked_reason:
                 target.structure = self._cad_structure(target.doc, target.source.tree)
-        dialog = PushDialog(plans, self._push_notes(targets), any(t.structure is not None for t in targets))
+        design_id = (plans[0].item.design_id if plans[0].item else None) or link.design_id
+        offered = {r.new_item.key: r.new_item for p in plans for r in p.rows if r.new_item is not None}
+        for new in offered.values():
+            component = documents.find_document_by_path(new.file_path)
+            if component is None or not design_id:
+                new.problem = "Not in Cascadia yet. Open it and use New Part or Link."
+            elif documents.is_modified(component):
+                new.problem = "Not in Cascadia yet, and it has unsaved changes. Save it, then Push again."
+        where = " · ".join(t for t in (self._catalog.get_design_code_cached(design_id),
+                                       self._catalog.get_branch_label(link.branch_id) or "main") if t)
+        dialog = PushDialog(plans, self._push_notes(targets), any(t.structure is not None for t in targets),
+                            self._catalog, design_id, where)
         if dialog.exec() != _ACCEPTED:
             return
 
+        # Somewhere else always means that design's main: nothing on another
+        # design's change order is visible to this assembly.
+        new_design_id = dialog.new_item_design_id or design_id or ""
+        new_branch_id = link.branch_id if new_design_id == design_id else None
         sent: List[str] = []
+        problems: List[str] = []
+        convert_jobs: List[Tuple[str, str]] = []
+        with qt.wait_cursor():
+            new_parts = [self._prepare_new_part(n, new_design_id, new_branch_id) for n in offered.values()
+                         if n.selected]
+        cad = assembly_reader.cad_system()
 
         def work(progress, ct):
+            for part in new_parts:
+                ct.check()
+                job_id = self._create_new_part(part, problems, progress, ct)
+                if job_id and part.new.item is not None:
+                    convert_jobs.append((job_id, part.new.item.item_number))
+            problems.extend(self._bom_push.use_new_items(plans))
+            for part in new_parts:
+                if part.new.item is not None:
+                    for target in targets:
+                        set_link(target.source.tree.components, part.new.key,
+                                 self._new_link(part.new.item, new_design_id, new_branch_id))
             self._bom_push.execute_tree(plans, progress, ct)
             for target, plan in zip(targets, plans):
                 item = plan.result.item if plan.result is not None else None
@@ -859,6 +890,9 @@ class PlmController:
                     continue
                 ct.check()
                 progress("Sending CAD structure…")
+                if new_parts:  # it names the new items too
+                    target.structure = build_structure_snapshot(target.source.tree, cad, _GENERATOR) \
+                        or target.structure
                 if self._workflows.push_structure(item, target.source.link, target.path, target.structure, ct):
                     sent.append(item.id)
 
@@ -866,10 +900,18 @@ class PlmController:
         # Also after an error or a cancel: what was written stays written.
         for target, plan in zip(targets, plans):
             self._apply_pushed_item(target, plan)
+        created = [p for p in new_parts if p.new.item is not None]
+        for part in created:
+            with documents.unmodified_stay_so():
+                self._link_new_item(part.doc, part.new.file_path, part.new.item, new_design_id, new_branch_id, None)
+        for job_id, number in convert_jobs:
+            self._watch_convert_job(job_id, number)
         self.refresh_doc_state()
 
         results = [(p, p.result) for p in plans if p.result is not None]
         lines = []
+        if created:
+            lines.append("Created " + ", ".join(p.new.item.item_number for p in created) + ".")
         for plan, result in results:
             done = [f"{n} {word}" for n, word in ((result.added, "added"), (result.changed, "changed"),
                                                   (result.removed, "removed")) if n]
@@ -890,10 +932,59 @@ class PlmController:
         if skipped:
             message += "\nNot pushed: " + ", ".join(skipped) + "."
         failures = [f if len(plans) == 1 else f"{p.link.item_number}: {f}" for p, r in results for f in r.failures]
+        failures = problems + failures
+        if any(documents.is_assembly(p.doc) for p in created):
+            message += "\nPush again to send the BOMs of the new sub-assemblies."
         if failures:
             qt.warning(message + "\n\nNot written:\n" + "\n".join(f"• {f}" for f in failures[:15]))
         else:
             qt.info(message)
+
+    def _prepare_new_part(self, new: NewItem, design_id: str, branch_id: Optional[str]) -> "_NewPart":
+        """Everything FreeCAD has to say about a component that gets an item (GUI thread)."""
+        found = documents.find_document_by_path(new.file_path)
+        doc = self._load_fully(found) if found is not None else None
+        if doc is None:
+            return _NewPart(new, None)
+        meta = self._metadata.extract_all(doc)
+        weight = f"{round(meta.mass_kg, 3)}" if meta.mass_kg is not None else None
+        config = self._config.config
+        return _NewPart(
+            new, doc,
+            request=CreateItemRequest(
+                item_type="Part", name=new.name, design_id=design_id, branch_id=branch_id,
+                commit_message=f"Created from FreeCAD: {os.path.basename(new.file_path)}" if branch_id else None,
+                part_type=new.part_type, material=meta.material_name, weight=weight,
+                weight_unit="kg" if weight else None),
+            # Two components may share a file name: each export needs its own folder.
+            step_path=export.export_step(doc, self._logger, tempfile.mkdtemp(dir=cfg.get_temp_dir()))
+            if config.export_step_on_check_in else None,
+            structure=self._cad_structure(doc))
+
+    def _create_new_part(self, part: "_NewPart", problems: List[str], progress, ct) -> Optional[str]:
+        """Create one component's item and upload its file (worker thread). One
+        that fails is reported; the others still go through."""
+        new = part.new
+        if part.doc is None or part.request is None:
+            problems.append(f"{new.name}: FreeCAD loaded only part of this file. Open it and use New Part.")
+            return None
+        try:
+            progress(f"Creating {new.name}…")
+            new.item = self._api.create_item(part.request, ct)
+            new.branch_id = part.request.branch_id
+            job_id, warning = self._workflows.upload_new_part(
+                new.item, new.branch_id, new.file_path, True, part.step_path, None, part.structure,
+                self._config.config.step_mesh_quality, progress, ct)
+            if warning:
+                problems.append(f"{new.item.item_number}: {warning}")
+            return job_id
+        except CascadiaApiError as ex:
+            if is_fatal(ex):
+                raise
+            problems.append(f"{new.name}: {ex.message}" if new.item is None else
+                            f"{new.item.item_number} was created, but its file was not uploaded "
+                            f"({ex.message}). Use Check In on it.")
+            return None
 
     @staticmethod
     def _load_fully(doc):
@@ -993,7 +1084,7 @@ class PlmController:
             return None
         try:
             return build_structure_snapshot(tree or self._assemblies.read(doc), assembly_reader.cad_system(),
-                                            f"cascadia-freecad-connector/{cfg.ADDON_VERSION}")
+                                            _GENERATOR)
         except Exception as ex:  # noqa: BLE001
             self._logger.error("Could not read the assembly structure", ex)
             return None
@@ -1191,6 +1282,9 @@ class PlmController:
             return ex.message
         return str(ex)
 
+
+# Who built a CAD structure snapshot.
+_GENERATOR = f"cascadia-freecad-connector/{cfg.ADDON_VERSION}"
 
 # QDialog.DialogCode.Accepted == 1 in both PySide2 and PySide6; keep the gui import lazy.
 _ACCEPTED = 1

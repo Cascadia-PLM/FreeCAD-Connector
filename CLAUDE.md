@@ -160,6 +160,9 @@ against it, so a change there is a protocol change.
 
 - After branch checkout/create, address `branchItem.currentItemId` everywhere;
   refresh from every PUT response. Item reservation and file lock are independent.
+- Creating an item on a branch reserves nothing, yet uploading a file to it there
+  needs the caller's check-out (400 otherwise, seen on 0.7.0):
+  `pdm_workflows.upload_new_part` holds the item while its files go up.
 - File checkin returns a **new fileId every version**. Every create schema
   requires `revision` (min length 1), so the client must send one. Items get
   `"-"`, the app's own unreleased marker — `RevisionService.isWorkingRevision`
@@ -210,9 +213,10 @@ against it, so a change there is a protocol change.
   search, status, check out/in/cancel, get latest, property sync, STEP pipeline,
   guided ECO flow).
 - Phase 2: **Push** writes the BOMs of the active assembly and its linked
-  sub-assemblies (the SW add-in still has a placeholder). Not built: creating
-  items for unlinked components, and items for parts modelled inside the
-  assembly file (Fasteners-workbench screws are such parts).
+  sub-assemblies (the SW add-in still has a placeholder), and creates items for
+  unlinked components only when the user ticks them - never by default. Not
+  built: items for parts modelled inside the assembly file
+  (Fasteners-workbench screws are such parts).
 - The STEP → GLB/thumbnail pipeline (`POST /files/{id}/convert`) needs the
   conversion queue + CAD workers (RabbitMQ/Docker). Without them the server
   answers 500 `DB_QUERY_FAILED` (its mapper mislabels the AMQP ECONNREFUSED).

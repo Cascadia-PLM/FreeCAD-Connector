@@ -122,6 +122,7 @@ def save(doc) -> bool:
 def save_as(doc, path: str) -> bool:
     try:
         doc.saveAs(path)
+        set_modified(doc, False)
         return True
     except Exception:  # noqa: BLE001
         return False

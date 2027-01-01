@@ -84,6 +84,14 @@ def _collect(components: List[CadComponent], kind: str) -> List[CadComponent]:
     return out
 
 
+def set_link(components: List[CadComponent], key: str, link: DocumentLink) -> None:
+    """Record the item a component got after the tree was read, wherever it is used."""
+    for c in components:
+        if c.kind == EXTERNAL and c.key == key:
+            c.link = link
+        set_link(c.children, key, link)
+
+
 def flatten_components(components: List[CadComponent]) -> List[CadComponent]:
     """The assembly's single-level BOM: linked documents, with containers that
     only exist inside the assembly file (App::Part, groups) dissolved into it

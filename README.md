@@ -31,7 +31,11 @@ their items' BOMs and shows every difference before writing anything. You
 choose what goes through:
 
 - Components are matched by the Cascadia item their own document is linked to.
-  Components without an item are listed and left out; use New Part or Link first.
+  Components without an item are listed and left out, unless you tick **Create
+  item**: Push then creates the item, uploads its file, links it and adds the BOM
+  line. You pick the part type per component, and one place for all new items:
+  the assembly's own design and branch, or the main of another design that is
+  not under change control (a parts library, say).
 - BOM lines that CAD does not know about (glue, labels) stay unless you tick them.
 - A sub-assembly is one line on its parent's BOM, and gets its own section for
   its own BOM. That BOM is written where the sub-assembly's document is linked,
