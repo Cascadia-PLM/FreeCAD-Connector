@@ -304,6 +304,19 @@ def test_step_upload_names_its_source_file(server, tmp_path):
     assert b"file1_derivativeSourceFileId" not in body
 
 
+def test_step_version_names_its_source_file(server, tmp_path):
+    Stub.routes[("POST", r"/api/v1/files/s/checkin")] = lambda h, b: (200, {"data": {"newVersion": {"id": "s2"}}}, None)
+    f = tmp_path / "a.step"
+    f.write_bytes(b"ISO")
+    api = CascadiaApiClient(server)
+    done = api.file_checkin("s", str(f), derivative_source_file_id="native-1")
+    body = Stub.requests[-1][3]
+    assert b'name="derivativeSourceFileId"' in body and b"native-1" in body
+    assert done.effective_new_version.id == "s2"
+    api.file_checkin("s", str(f))
+    assert b"derivativeSourceFileId" not in Stub.requests[-1][3]
+
+
 def test_bom_line_and_structure_routes(server):
     Stub.routes[("GET", r"/api/v1/items/a/relationships\?type=BOM")] = lambda h, b: (200, {"data": {"relationships": [
         {"id": "r", "targetId": "old-row", "quantity": "2.000", "findNumber": 3,

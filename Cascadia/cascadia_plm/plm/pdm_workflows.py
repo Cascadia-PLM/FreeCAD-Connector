@@ -100,6 +100,9 @@ class FilePlan:
     format_differs: bool = False
 
 
+STEP_DERIVATIVE_PREFIX = "STEP derivative (auto-exported"
+
+
 def _ext(name: str) -> str:
     return os.path.splitext(name)[1].lower()
 
@@ -184,6 +187,27 @@ def pick_file_to_version(files: List[VaultFile], local_path: str) -> Optional[Va
         if _ext(f.display_name) == ext:
             return f
     return None
+
+
+def pick_step_to_version(files: List[VaultFile], step_path: str) -> Optional[VaultFile]:
+    """The auto-exported STEP a new export replaces, or None to upload a new file.
+
+    Only a STEP this connector derived from a native file qualifies: one that a
+    person uploaded (a supplier's model, say) must not gain our export as its
+    next version just because the names match. Servers before 0.7 do not record
+    the source, so the description we upload with counts too.
+    """
+    name = os.path.basename(step_path).lower()
+
+    def ours(f: VaultFile) -> bool:
+        metadata = f.extra.get("metadata")
+        description = metadata.get("description") if isinstance(metadata, dict) else None
+        return bool(f.extra.get("derivativeSourceFileId")) \
+            or str(description or "").startswith(STEP_DERIVATIVE_PREFIX)
+
+    # Newest first: earlier connector versions uploaded a new STEP every time.
+    matches = [f for f in files if f.is_latest_version and f.display_name.lower() == name and ours(f)]
+    return max(matches, key=lambda f: _ts(f.uploaded_at), default=None)
 
 
 class PdmWorkflows:
@@ -462,7 +486,7 @@ class PdmWorkflows:
                  progress: ProgressFn = None, ct: CancellationToken = NONE) -> CheckInResult:
         """The ordered check-in protocol (section 1.7):
           1. new file version (file checkin with bytes -> NEW fileId)
-          2. optional STEP upload + convert job
+          2. optional STEP derivative (next version of the last one) + convert job
           3. optional thumbnail upload
           4. PUT metadata commit - ALWAYS on a branch, even with no field
              changes, so the merge assigns a revision
@@ -528,14 +552,13 @@ class PdmWorkflows:
         if options.step_file_path and os.path.exists(options.step_file_path):
             report(progress, "Uploading STEP for web viewer…")
             try:
-                step_upload = self._api.upload_files(
-                    item_id, branch_id,
-                    [UploadSpec(options.step_file_path, "STEP derivative (auto-exported by FreeCAD add-in)",
-                                # Only the version uploaded just now: link.file_id may be
-                                # stale, and a STEP of unsaved-to-vault work has no source.
-                                derivative_source_file_id=new_file_id if is_native_file(local_path) else None)], ct)
-                if step_upload.files:
-                    convert = self._api.convert_file(step_upload.files[0].id, options.mesh_quality, ct)
+                # Only the version uploaded just now: link.file_id may be
+                # stale, and a STEP of unsaved-to-vault work has no source.
+                source_id = new_file_id if is_native_file(local_path) else None
+                step_id = self._send_step(item_id, branch_id, context.main_branch_id, options.step_file_path,
+                                          source_id, ct)
+                if step_id:
+                    convert = self._api.convert_file(step_id, options.mesh_quality, ct)
                     result.convert_job_id = convert.job_id or None
             except CascadiaApiError as ex:
                 self._logger.warning(f"STEP upload/convert failed (non-fatal): {ex}")
@@ -595,6 +618,31 @@ class PdmWorkflows:
                                            state=final_item.state, design_id=design_id, branch_id=branch_id,
                                            file_id=new_file_id or link.file_id)
         return result
+
+    def _send_step(self, item_id: str, branch_id: Optional[str], main_branch_id: Optional[str], step_path: str,
+                   source_id: Optional[str], ct: CancellationToken) -> Optional[str]:
+        """Store the exported STEP and return its file id: the next version of
+        the STEP exported last time, or a new file the first time."""
+        description = STEP_DERIVATIVE_PREFIX + " by FreeCAD add-in)"
+        listing = self._api.get_item_files(item_id, branch_id, main_branch_id, ct)
+        previous = pick_step_to_version(listing.files, step_path)
+        if previous is None:
+            uploaded = self._api.upload_files(
+                item_id, branch_id, [UploadSpec(step_path, description, derivative_source_file_id=source_id)], ct)
+            return uploaded.files[0].id if uploaded.files else None
+        if not previous.is_checked_out:
+            self._api.file_checkout(previous.id, ct)
+        try:
+            version = self._api.file_checkin(previous.id, step_path, description, ct,
+                                             derivative_source_file_id=source_id).effective_new_version
+        except CascadiaApiError:
+            if not previous.is_checked_out:  # don't leave our lock behind on a file nobody opens
+                try:
+                    self._api.file_unlock(previous.id, ct)
+                except CascadiaApiError as ex:
+                    self._logger.warning(f"STEP unlock: {ex}")
+            raise
+        return version.id if version else None
 
     def send_structure(self, file_id: str, snapshot: Dict[str, Any], ct: CancellationToken = NONE) -> bool:
         """Store the CAD structure on a native file version. Best-effort: the
