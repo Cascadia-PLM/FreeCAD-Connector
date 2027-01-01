@@ -55,6 +55,79 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
   `App.addDocumentObserver` hook (save → optional auto-sync; close → check-in
   prompt) and the permanent status-bar QLabel.
 
+## Connector (for the Cascadia CAD Bridge)
+
+`cascadia_plm/connector/` is a loopback JSON-RPC endpoint through which the
+Cascadia CAD Bridge (a separate Node.js process, not in this repo) drives this
+FreeCAD: documents (list / open / activate / save / saveAs / reload / close),
+the PLM link in `doc.Meta`, STEP + PNG export. It and the workbench's commands
+are independent - neither needs the other. Wire protocol 1 is spelled out at
+the top of `connector/server.py`; the bridge's TypeScript client is written
+against it, so a change there is a protocol change.
+
+- **Discovery file**: `%APPDATA%\Cascadia\FreeCAD\connector.json` -
+  `{protocol, port, token, pid, version, freecadVersion, startedAt}`. Written
+  atomically once the listener answers; removed at exit (`aboutToQuit` +
+  `atexit`) only while it still holds this process's pid, so the FreeCAD
+  started last owns it. When that one goes - taking the file with it, or
+  crashing and leaving it pointing at nothing - a FreeCAD still running
+  publishes itself again (`reclaim_discovery_file`, every 5 s): a file that is
+  gone, unreadable, or names a port nobody listens on is replaced.
+- **Env switches**: `CASCADIA_FREECAD_CONNECTOR=0|off|false` disables it;
+  `CASCADIA_FREECAD_CONNECTOR_PORT` forces one port instead of the first free
+  one in 27930..27945 (taken -> logged, and the connector stays off).
+- **Security model**: it listens on `127.0.0.1` only and every request needs
+  the per-launch bearer token from the discovery file, which sits in the user's
+  profile (0600 where the OS has modes). Whatever a browser could send - an
+  `Origin` header, or a `Host` that is not `127.0.0.1:<port>` /
+  `localhost:<port>` (DNS rebinding) - gets 403 before the token is looked at,
+  and no CORS header is ever sent.
+- **Where the code lives** (the same hard split): `server.py` is pure stdlib -
+  HTTP, auth, the envelope, the discovery file, port choice, the `Dispatcher`
+  hand-off - and unit-tested under plain Python. `methods.py` is FreeCAD-aware
+  and GUI-free (the method table; failures are `RpcError(code, message)`).
+  `pump.py` is the Qt side: a plain `QTimer` draining the call queue on the GUI
+  thread, for the same reason as `gui/async_task.py`. `autostart.py` starts and
+  stops the one instance.
+- **Rules that shaped it**: it starts from `InitGui.py`, not `Initialize()`
+  (workbenches load lazily; the bridge must work whichever one is active), and
+  only once the event loop runs. It never creates the `PlmController` (that
+  would auto-connect); it only calls `on_doc_changed()` on one that exists.
+  HTTP threads never touch FreeCAD: a method body runs on the GUI thread, and
+  only from its idle loop. A timer also fires inside a dialog's or a menu's
+  nested loop and inside the `processEvents()` behind FreeCAD's progress bar,
+  where whatever is on the stack is still using documents and views - so
+  `pump.gui_busy()` holds calls back while a modal dialog is open, in a nested
+  event loop (a menu, a dialog's own `exec()`), while the wait cursor is up and
+  before the main loop runs. It cannot see a macro that spins `processEvents()`
+  itself, nor the OS's own modal loops (on Windows a drag is one). A call whose
+  deadline passed before it started is dropped, not run late, and answered
+  `busy` (with `waitingOn`, the guard's reason): nothing changed, the bridge
+  may ask again. `timeout` is kept for a call that *started* and overran - it
+  is still running, so its caller knows nothing about the document's state.
+  `workbench.suppress_close_prompt` keeps the check-in-on-close prompt quiet
+  while the connector closes or reloads a document.
+- **FreeCAD facts behind `methods.py`**: `App.openDocument` only recognises an
+  open file by the exact spelling of its path and opens a second copy under any
+  other (hence `find_document_by_path` first). `Document.restore()` empties the
+  document *before* it reads the file - an unreadable file leaves it empty, so
+  reload checks the file first - keeps `Name`, and is announced to observers
+  as "document deleted", just like a close. A refused `openDocument` /
+  `loadFile` leaves no document active (and `loadFile` its empty document).
+  Headless there is no unsaved-changes flag at all: assigning `doc.Meta` does
+  not even touch the document, so the connector sets the GUI's `Modified`
+  itself.
+- **Tests**: `tests/test_connector_server.py` (the transport, plain pytest) and
+  `tests/test_freecad_connector.py`, which runs
+  `tests/freecad_connector_script.py` inside FreeCADCmd: every method over real
+  HTTP against real documents, then the pump, its busy guards and `autostart`
+  under a Qt event loop - an off-screen `QApplication` where FreeCAD ships the
+  `offscreen` platform plugin (1.1 does), else a `QCoreApplication`, and the
+  two guards that need widgets are reported as not exercised. Neither starts
+  the GUI: thumbnails and the `Modified` flag are checked against a running
+  FreeCAD with `python tools\connector_probe.py smoke` (also `info` and
+  `call <method> <json>`).
+
 ## FreeCAD facts that shaped this code
 
 - FreeCAD does not keep `.FCStd` open: downloads can overwrite the file while

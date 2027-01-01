@@ -122,11 +122,25 @@ def import_file(path: str):
     Uses FreeCAD's registered importer for the extension; the new document is
     named after the file. Returns the document (or None).
     """
+    try:
+        return import_document(path)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def import_document(path: str):
+    """``import_file`` for callers that need to know why it failed: raises FreeCAD's own error.
+
+    A failing importer has usually created its (empty) document already - that
+    stray is closed here, so a refused file leaves nothing behind.
+    """
     before = set(App.listDocuments().keys())
     try:
         App.loadFile(path)
-    except Exception:  # noqa: BLE001
-        return None
+    except Exception:
+        for name in set(App.listDocuments().keys()) - before:
+            close(App.getDocument(name))
+        raise
     after = set(App.listDocuments().keys())
     new_names = [n for n in after - before]
     doc = App.getDocument(new_names[0]) if new_names else App.ActiveDocument
@@ -139,15 +153,32 @@ def import_file(path: str):
     return doc
 
 
-def _activate(doc) -> None:
+def activate(doc, fit_view: bool = False) -> None:
+    """Make ``doc`` the active document. ``fit_view`` also zooms its 3D view to fit: right
+    for a document that was just opened, wrong for one the user is working in."""
     try:
         App.setActiveDocument(doc.Name)
         if gui_up():
             Gui.ActiveDocument = Gui.getDocument(doc.Name)
-            try:
-                Gui.SendMsgToActiveView("ViewFit")
-            except Exception:  # noqa: BLE001
-                pass
+            if fit_view:
+                try:
+                    Gui.SendMsgToActiveView("ViewFit")
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _activate(doc) -> None:
+    activate(doc, fit_view=True)
+
+
+def set_modified(doc, modified: bool) -> None:
+    """Set the GUI's "has unsaved changes" flag. Headless FreeCAD keeps no such flag: no-op."""
+    if not gui_up():
+        return
+    try:
+        Gui.getDocument(doc.Name).Modified = modified
     except Exception:  # noqa: BLE001
         pass
 
