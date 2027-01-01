@@ -203,7 +203,7 @@ def top_level_shape_objects(doc) -> List:
         return []
     candidates = []
     for o in objects:
-        if o.TypeId.startswith(("App::Origin", "App::Plane", "App::Line", "Sketcher::", "Spreadsheet::",
+        if o.TypeId.startswith(("App::Origin", "App::Plane", "App::Line", "App::Point", "Sketcher::", "Spreadsheet::",
                                 "App::DocumentObjectGroup", "TechDraw::")):
             continue
         shape = getattr(o, "Shape", None)

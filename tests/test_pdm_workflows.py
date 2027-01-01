@@ -50,6 +50,14 @@ class FakeApi:
         self.released_of: Dict[str, str] = {}  # working row -> released row
         self.file_bytes = b"SERVER"
         self.update_returns_new_id: Optional[str] = None
+        self.step_sources: List[Optional[str]] = []
+        self.step_error: Optional[CascadiaApiError] = None
+        self.structure_error: Optional[CascadiaApiError] = None
+
+    def put_file_structure(self, file_id, snapshot, ct=None):
+        self._c("structure", file_id, snapshot)
+        if self.structure_error:
+            raise self.structure_error
 
     def _c(self, *a):
         self.calls.append(a)
@@ -116,11 +124,17 @@ class FakeApi:
         with open(target, "wb") as f:
             f.write(self.file_bytes)
 
-    def file_checkin(self, file_id, path, description=None, ct=None):
+    def file_checkin(self, file_id, path, description=None, ct=None, derivative_source_file_id=None):
         self._c("file_checkin", file_id, os.path.basename(path), description)
+        if path.endswith(".step"):
+            self.step_sources.append(derivative_source_file_id)
+            if self.step_error:
+                raise self.step_error
+            return FileCheckinResponse(new_version=vf("NEWSTEP", os.path.basename(path), version=2))
         return FileCheckinResponse(new_version=vf("NEWFILE", os.path.basename(path), version=2, hash="h2"))
 
     def upload_files(self, item_id, branch_id, specs, ct=None):
+        self.step_sources += [s.derivative_source_file_id for s in specs if s.file_path.endswith(".step")]
         self._c("upload_files", item_id, branch_id, [os.path.basename(s.file_path) for s in specs],
                 [s.is_thumbnail for s in specs])
         return FilesResponse(files=[vf("UP-" + os.path.basename(s.file_path), os.path.basename(s.file_path)) for s in specs])
@@ -346,6 +360,87 @@ def test_check_in_uploads_new_file_when_no_same_format_file_exists(env, tmp_path
     assert not any(c[0] == "file_checkin" for c in api.calls)
     assert ("set_primary", "i", "UP-PN-8.FCStd") in api.calls and r.became_primary_model
     assert not any(c[0] == "update_item" for c in api.calls)           # main + no changes -> no PUT
+
+
+@pytest.mark.parametrize("error", [None, CascadiaApiError(404, "NOT_FOUND", "server before 0.7")])
+def test_check_in_ties_structure_and_step_to_the_new_version(env, tmp_path, error):
+    api, wf, _, _ = env
+    local, step = tmp_path / "A.FCStd", tmp_path / "A.step"
+    local.write_bytes(b"bytes")
+    step.write_bytes(b"ISO")
+    api.structure_error = error
+    api.items["wc"] = CascadiaItem(id="wc", master_id="m", item_number="A", design_id="d1")
+    api.files["wc"] = [vf("oldfile", "A.FCStd")]
+    r = wf.check_in(DocumentLink(item_id="wc", design_id="d1", branch_id="eco1b", file_id="oldfile"), str(local),
+                    CheckInOptions(commit_message="m", step_file_path=str(step), structure={"schemaVersion": 2}))
+    names = [c[0] for c in api.calls]
+    assert ("structure", "NEWFILE", {"schemaVersion": 2}) in api.calls
+    assert names.index("structure") < names.index("checkin_item")  # needs the reservation
+    assert api.step_sources == ["NEWFILE"] and r.new_file_id == "NEWFILE"
+
+
+def _check_in_with_step(env, tmp_path, *step_files):
+    api, wf, _, _ = env
+    local, step = tmp_path / "A.FCStd", tmp_path / "A.step"
+    local.write_bytes(b"bytes")
+    step.write_bytes(b"ISO")
+    api.items["wc"] = CascadiaItem(id="wc", master_id="m", item_number="A", design_id="d1")
+    api.files["wc"] = [vf("oldfile", "A.FCStd"), *step_files]
+    return wf.check_in(DocumentLink(item_id="wc", design_id="d1", branch_id="eco1b"), str(local),
+                       CheckInOptions(commit_message="m", step_file_path=str(step)))
+
+
+def _derived(id, name="A.step", **kw):
+    f = vf(id, name, **kw)
+    f.extra = {"derivativeSourceFileId": "oldfile"}
+    return f
+
+
+def test_check_in_versions_the_step_it_exported_before(env, tmp_path):
+    r = _check_in_with_step(env, tmp_path, _derived("s1"), _derived("s2", uploaded="2026-02-01T00:00:00Z"),
+                            _derived("s0", latest=False, uploaded="2026-03-01T00:00:00Z"))
+    api = env[0]
+    assert ("file_checkout", "s2") in api.calls                        # the newest current one
+    assert [c[1] for c in api.calls if c[0] == "file_checkin"] == ["oldfile", "s2"]
+    assert not any(c[0] == "upload_files" for c in api.calls)
+    assert api.step_sources == ["NEWFILE"]
+    assert ("convert_file", "NEWSTEP", "standard") in api.calls and r.convert_job_id == "job1"
+
+
+def test_check_in_versions_a_step_from_a_server_that_records_no_source(env, tmp_path):
+    old = vf("s1", "A.step")
+    old.extra = {"metadata": {"description": "STEP derivative (auto-exported)"}}
+    _check_in_with_step(env, tmp_path, old)
+    assert any(c[:2] == ("file_checkin", "s1") for c in env[0].calls)
+
+
+def test_check_in_never_versions_a_step_someone_uploaded(env, tmp_path):
+    _check_in_with_step(env, tmp_path, vf("supplier", "A.step"), _derived("other", "B.step"))
+    api = env[0]
+    assert [c[1] for c in api.calls if c[0] == "file_checkin"] == ["oldfile"]
+    assert ("upload_files", "wc", "eco1b", ["A.step"], [False]) in api.calls
+
+
+def test_failed_step_version_releases_its_lock_and_does_not_stop_the_check_in(env, tmp_path):
+    env[0].step_error = CascadiaApiError(500, "INTERNAL", "boom")
+    r = _check_in_with_step(env, tmp_path, _derived("s1"))
+    api = env[0]
+    assert ("file_unlock", "s1") in api.calls and r.convert_job_id is None
+    assert any(c[0] == "checkin_item" for c in api.calls)
+
+
+def test_push_structure_only_goes_to_the_version_the_local_file_came_from(env, tmp_path):
+    api, wf, _, fm = env
+    local = tmp_path / "A.FCStd"
+    local.write_bytes(b"bytes")
+    item = CascadiaItem(id="i", master_id="m", item_number="A", design_id="d1")
+    link = DocumentLink(item_id="i", design_id="d1")
+    fm.mark_synced(fm.get_or_create_entry(str(local)), "f1", 1, "h1")
+    api.files["i"] = [vf("f1", "A.FCStd", hash="h1")]
+    assert wf.push_structure(item, link, str(local), {})
+    api.files["i"] = [vf("f2", "A.FCStd", hash="h2", version=2)]  # someone checked in since
+    assert not wf.push_structure(item, link, str(local), {})
+    assert [c[1] for c in api.calls if c[0] == "structure"] == ["f1"]
 
 
 def test_check_in_guards_upload_size(env, tmp_path):

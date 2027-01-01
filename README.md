@@ -11,7 +11,7 @@ dialogs for everything richer
 | Connection | Connect |
 | Create & Link | New Part · Link |
 | File Ops | Check Out · Check In · Cancel Check Out · Get Latest |
-| Sync | Sync Properties · Push (assembly + BOM — Phase 2) |
+| Sync | Sync Properties · Push (assembly → BOM) |
 | Browse | Search · Status |
 | Settings | Settings |
 
@@ -25,6 +25,20 @@ rendered as a permanent label in the FreeCAD **status bar**:
 ```
 Cascadia: TDJ-25 · ECO-000521 · TDJ-25-P-10003-TUBE (in work) · Draft · checked out by me
 ```
+
+**Push** compares the open assembly with its item's BOM and shows every
+difference before writing anything. You choose what goes through:
+
+- Components are matched by the Cascadia item their own document is linked to.
+  Components without an item are listed and left out; use New Part or Link first.
+- BOM lines that CAD does not know about (glue, labels) stay unless you tick them.
+- A sub-assembly is one line. Push its own BOM from its own document.
+- Parts modelled inside the assembly file have no item, so they are not on the BOM.
+- If a linked file cannot be loaded, Push stops: the counts would be wrong.
+
+The assembly's own structure is also stored with its file version (server 0.7
+or later), on Check In, New Part and Push. The web app shows it on the part's
+BOM Structure tab.
 
 ## How it works (the Cascadia specifics)
 
@@ -120,6 +134,8 @@ Cascadia/                          the FreeCAD Mod folder (junction target)
    │  ├─ client.py                 CascadiaApiClient (urllib; Bearer; cookie-jar bootstrap)
    │  ├─ models.py                 DTOs (camelCase JSON ↔ dataclasses, `extra` kept)
    │  ├─ pdm_workflows.py          protocol brain: resolve / peek / check-out / check-in / cancel / get-latest
+   │  ├─ assembly.py               component tree → flat BOM list, CAD structure snapshot
+   │  ├─ bom_push.py               Push: BOM comparison and the selected writes
    │  ├─ context_catalog.py        designs + branch choices (main / ECOs / workspaces)
    │  ├─ property_sync.py          mapping, diff rows, push payload
    │  ├─ config_manager.py         %AppData%\Cascadia\FreeCAD\config.json
@@ -127,8 +143,8 @@ Cascadia/                          the FreeCAD Mod folder (junction target)
    │  ├─ file_manager.py           workspace + SHA-256 cache
    │  ├─ document_link.py          CascadiaPLM_* ↔ DocumentLink
    │  └─ multipart.py, logger.py, cancellation.py
-   ├─ freecad_bridge/              FreeCAD-aware, no GUI: doc.Meta link, metadata/mass/material, STEP/PNG export, open/save/reload/import
-   ├─ gui/                         PySide dialogs (Connect, Settings, Search, Link, New Part, ECO guide, Check In, Sync Properties, Status, …)
+   ├─ freecad_bridge/              FreeCAD-aware, no GUI: doc.Meta link, assembly tree, metadata/mass/material, STEP/PNG export, open/save/reload/import
+   ├─ gui/                         PySide dialogs (Connect, Settings, Search, Link, New Part, ECO guide, Check In, Sync Properties, Push, Status, …)
    ├─ connector/                   local RPC endpoint for the Cascadia CAD Bridge: server (pure), methods, pump (Qt), autostart
    ├─ controller.py                PlmController: every command (port of PlmController.cs)
    ├─ commands.py                  Gui.Command wrappers + enable rules
@@ -136,6 +152,7 @@ Cascadia/                          the FreeCAD Mod folder (junction target)
 tests/                             pytest: pure layer (http.server stub, fake API) + bridge script driven inside FreeCADCmd
 tools/api_harness.py               headless exerciser: auth | smoke | roundtrip | ecoflow
 tools/connector_probe.py           talks to a running FreeCAD through the connector: info | call | smoke
+tools/push_check.py                live Push check with real FreeCAD documents (dev server only: it creates data)
 server-patches/                    .fcstd upload allowlist patch for cascadia-private
 ```
 
@@ -162,11 +179,11 @@ intended smoke-test set — its STEP files open in FreeCAD via Search ▸ Downlo
 
 - Phase 0 + Phase 1 feature-complete at parity with the SolidWorks add-in
   (connect, link, new part, search, status, check out/in/cancel, get latest,
-  property sync, STEP pipeline, guided ECO flow); Push (assembly + BOM) is the
-  Phase 2 placeholder, exactly as in the SolidWorks add-in.
+  property sync, STEP pipeline, guided ECO flow). Push (assembly → BOM) is in
+  too, which the SolidWorks add-in does not have yet.
 - Pure layer + FreeCAD bridge covered by automated tests; in-app smoke via
   `tools/gui_smoke.py` (see CLAUDE.md). End-to-end against a live Cascadia
-  server is done with `tools/api_harness.py`.
+  server is done with `tools/api_harness.py` and `tools/push_check.py`.
 
 ## License
 

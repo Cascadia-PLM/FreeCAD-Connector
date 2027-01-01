@@ -95,6 +95,17 @@ step = export.export_step(doc2, log, tmp)
 assert step and os.path.getsize(step) > 100, step
 assert export.export_png(doc2, log, tmp) is None  # headless: no view
 
+# a PartDesign body or an assembly brings an Origin; none of it is geometry to export
+body_doc = App.newDocument("bodydoc")
+body = body_doc.addObject("PartDesign::Body", "Body")
+block = body.newObject("PartDesign::AdditiveBox", "Block")
+body_doc.addObject("Assembly::AssemblyObject", "Assembly")
+body_doc.recompute()
+assert any(o.TypeId == "App::Point" for o in body_doc.Objects)
+tops = [o.Name for o in documents.top_level_shape_objects(body_doc)]
+assert "Body" in tops and set(tops) <= {"Body", "Assembly"}, tops
+App.closeDocument("bodydoc")
+
 # import a STEP into a new document
 imported = documents.import_file(step)
 assert imported is not None and imported is not doc2
@@ -102,5 +113,87 @@ assert len(documents.top_level_shape_objects(imported)) >= 1
 assert not documents.is_assembly(imported)
 asm = imported.addObject("Assembly::AssemblyObject", "Assembly")
 assert documents.is_assembly(imported) and documents.document_type_name(imported) == "Assembly"
+
+# ---- assembly reader, on real linked documents ------------------------------
+from cascadia_plm.freecad_bridge.assembly_reader import AssemblyReader, cad_system  # noqa: E402
+from cascadia_plm.plm.assembly import build_structure_snapshot, flatten_components  # noqa: E402
+
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+adir = tempfile.mkdtemp(prefix="cascadia-asm-")
+
+
+def new_part(name):
+    d = App.newDocument(name)
+    d.addObject("Part::Box", "Box")
+    d.recompute()
+    d.saveAs(os.path.join(adir, name + ".FCStd"))
+    links.write(d, DocumentLink(item_id=name, master_id="m-" + name, item_number="PN-" + name))
+    d.save()
+    return d
+
+
+def link_to(parent, target, type_id="App::Link", count=0):
+    obj = parent.newObject(type_id, "Link")
+    obj.LinkedObject = target
+    if count:
+        obj.ElementCount = count
+    return obj
+
+
+bolt, plate = new_part("bolt"), new_part("plate")
+sub = App.newDocument("sub")
+sub.saveAs(os.path.join(adir, "sub.FCStd"))
+sub_asm = sub.addObject("Assembly::AssemblyObject", "Assembly")
+sub_asm.newObject("Assembly::JointGroup", "Joints")
+link_to(sub_asm, bolt.Box)
+link_to(sub_asm, bolt.Box)
+sub.recompute()
+sub.save()
+
+top = App.newDocument("top")
+top.saveAs(os.path.join(adir, "top.FCStd"))
+asm = top.addObject("Assembly::AssemblyObject", "Assembly")
+array = link_to(asm, bolt.Box, count=4)               # 4 bolts
+link_to(asm, array)                                    # a link to that array: 4 more
+link_to(asm, sub_asm, "Assembly::AssemblyLink")        # rigid sub-assembly
+link_to(asm, sub_asm, "Assembly::AssemblyLink").Rigid = False
+group = asm.newObject("App::DocumentObjectGroup", "Group")
+link_to(group, plate.Box)                              # listed by the group AND the assembly: 1 plate
+frame = asm.newObject("App::Part", "Frame")            # local container used twice: 2 more plates
+link_to(frame, plate.Box)
+link_to(asm, frame)
+asm.newObject("Part::Box", "Spacer")                   # modelled in place
+top.recompute()
+top.save()
+
+
+def check(tree):
+    flat = {c.file_name: c for c in flatten_components(tree.components)}
+    got = {n: c.quantity for n, c in flat.items()}
+    assert got == {"bolt.FCStd": 8, "sub.FCStd": 2, "plate.FCStd": 3}, got
+    assert flat["bolt.FCStd"].link.item_number == "PN-bolt" and flat["sub.FCStd"].link is None
+    assert flat["plate.FCStd"].link.item_number == "PN-plate"
+    assert [c.label for c in tree.local_parts] == ["Spacer"], tree.local_parts
+    sub_node = next(c for c in tree.components if c.file_name == "sub.FCStd")
+    assert [(c.file_name, c.quantity) for c in sub_node.children] == [("bolt.FCStd", 2)], sub_node.children
+    assert not tree.broken
+
+
+reader = AssemblyReader(links, log)
+check(reader.read(top))
+top_path = top.FileName
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+top = App.openDocument(top_path)  # FreeCAD loads linked documents partially: Meta must still be there
+check(reader.read(top))
+snapshot = build_structure_snapshot(reader.read(top), cad_system(), "test")
+assert snapshot["cadSystem"].startswith("FreeCAD 1") and len(snapshot["rows"]) >= 6
+
+for name in list(App.listDocuments()):
+    App.closeDocument(name)
+os.remove(os.path.join(adir, "plate.FCStd"))
+broken = reader.read(App.openDocument(top_path)).broken
+assert broken and all(c.label == "plate.FCStd" for c in broken), broken
 
 print("BRIDGE OK")

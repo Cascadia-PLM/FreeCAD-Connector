@@ -48,6 +48,9 @@ class CheckInOptions:
     thumbnail_path: Optional[str] = None               # preview PNG to upload as item thumbnail
     keep_checked_out: bool = False
     mesh_quality: str = "standard"
+    # The assembly's own structure (plm/assembly.py build_structure_snapshot);
+    # stored on the new native file version. None = not an assembly.
+    structure: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -95,6 +98,9 @@ class FilePlan:
     needs_import: bool = False
     # The server file's format differs from the local document's - never overwrite in place.
     format_differs: bool = False
+
+
+STEP_DERIVATIVE_PREFIX = "STEP derivative (auto-exported"
 
 
 def _ext(name: str) -> str:
@@ -183,6 +189,27 @@ def pick_file_to_version(files: List[VaultFile], local_path: str) -> Optional[Va
     return None
 
 
+def pick_step_to_version(files: List[VaultFile], step_path: str) -> Optional[VaultFile]:
+    """The auto-exported STEP a new export replaces, or None to upload a new file.
+
+    Only a STEP this connector derived from a native file qualifies: one that a
+    person uploaded (a supplier's model, say) must not gain our export as its
+    next version just because the names match. Servers before 0.7 do not record
+    the source, so the description we upload with counts too.
+    """
+    name = os.path.basename(step_path).lower()
+
+    def ours(f: VaultFile) -> bool:
+        metadata = f.extra.get("metadata")
+        description = metadata.get("description") if isinstance(metadata, dict) else None
+        return bool(f.extra.get("derivativeSourceFileId")) \
+            or str(description or "").startswith(STEP_DERIVATIVE_PREFIX)
+
+    # Newest first: earlier connector versions uploaded a new STEP every time.
+    matches = [f for f in files if f.is_latest_version and f.display_name.lower() == name and ours(f)]
+    return max(matches, key=lambda f: _ts(f.uploaded_at), default=None)
+
+
 class PdmWorkflows:
     def __init__(self, api: CascadiaApiClient, config: ConfigManager, files: FileManager, logger: Logger) -> None:
         self._api = api
@@ -254,15 +281,7 @@ class PdmWorkflows:
         # 1. The item row. at-context takes a ROW id (any row of the lineage)
         #    and resolves the master internally - a bare masterId only resolves
         #    when it happens to equal the first row's id.
-        try:
-            result.item = self._api.get_item(link.item_id, ct)
-        except CascadiaApiError as ex:
-            if not ex.is_not_found:
-                raise
-            self._logger.warning(f"Stored item id stale for {link.item_number}; recovering")
-            result.item = self._recover_item(link, ct)
-            if result.item is not None:
-                link.item_id = result.item.id
+        result.item = self.current_item(link, ct)
 
         if result.item is None:
             return result
@@ -295,6 +314,20 @@ class PdmWorkflows:
                 except CascadiaApiError:
                     pass  # display nicety only
         return result
+
+    def current_item(self, link: DocumentLink, ct: CancellationToken = NONE) -> Optional[CascadiaItem]:
+        """The row the link names, recovering (and repairing ``link``) when
+        that row id no longer resolves."""
+        try:
+            return self._api.get_item(link.item_id, ct)
+        except CascadiaApiError as ex:
+            if not ex.is_not_found:
+                raise
+        self._logger.warning(f"Stored item id stale for {link.item_number}; recovering")
+        item = self._recover_item(link, ct)
+        if item is not None:
+            link.item_id = item.id
+        return item
 
     def _recover_item(self, link: DocumentLink, ct: CancellationToken) -> Optional[CascadiaItem]:
         """Recovery when a stored row id no longer resolves: at-context on the
@@ -453,7 +486,7 @@ class PdmWorkflows:
                  progress: ProgressFn = None, ct: CancellationToken = NONE) -> CheckInResult:
         """The ordered check-in protocol (section 1.7):
           1. new file version (file checkin with bytes -> NEW fileId)
-          2. optional STEP upload + convert job
+          2. optional STEP derivative (next version of the last one) + convert job
           3. optional thumbnail upload
           4. PUT metadata commit - ALWAYS on a branch, even with no field
              changes, so the merge assigns a revision
@@ -511,15 +544,21 @@ class PdmWorkflows:
                 except CascadiaApiError as ex:
                     self._logger.warning(f"Could not set primary model (non-fatal): {ex}")
 
+        if options.structure and new_file_id:
+            report(progress, "Sending CAD structure…")
+            self.send_structure(new_file_id, options.structure, ct)
+
         # 2. STEP derivative -> conversion job (GLB + thumbnail for the web viewer).
         if options.step_file_path and os.path.exists(options.step_file_path):
             report(progress, "Uploading STEP for web viewer…")
             try:
-                step_upload = self._api.upload_files(
-                    item_id, branch_id,
-                    [UploadSpec(options.step_file_path, "STEP derivative (auto-exported by FreeCAD add-in)")], ct)
-                if step_upload.files:
-                    convert = self._api.convert_file(step_upload.files[0].id, options.mesh_quality, ct)
+                # Only the version uploaded just now: link.file_id may be
+                # stale, and a STEP of unsaved-to-vault work has no source.
+                source_id = new_file_id if is_native_file(local_path) else None
+                step_id = self._send_step(item_id, branch_id, context.main_branch_id, options.step_file_path,
+                                          source_id, ct)
+                if step_id:
+                    convert = self._api.convert_file(step_id, options.mesh_quality, ct)
                     result.convert_job_id = convert.job_id or None
             except CascadiaApiError as ex:
                 self._logger.warning(f"STEP upload/convert failed (non-fatal): {ex}")
@@ -579,6 +618,56 @@ class PdmWorkflows:
                                            state=final_item.state, design_id=design_id, branch_id=branch_id,
                                            file_id=new_file_id or link.file_id)
         return result
+
+    def _send_step(self, item_id: str, branch_id: Optional[str], main_branch_id: Optional[str], step_path: str,
+                   source_id: Optional[str], ct: CancellationToken) -> Optional[str]:
+        """Store the exported STEP and return its file id: the next version of
+        the STEP exported last time, or a new file the first time."""
+        description = STEP_DERIVATIVE_PREFIX + " by FreeCAD add-in)"
+        listing = self._api.get_item_files(item_id, branch_id, main_branch_id, ct)
+        previous = pick_step_to_version(listing.files, step_path)
+        if previous is None:
+            uploaded = self._api.upload_files(
+                item_id, branch_id, [UploadSpec(step_path, description, derivative_source_file_id=source_id)], ct)
+            return uploaded.files[0].id if uploaded.files else None
+        if not previous.is_checked_out:
+            self._api.file_checkout(previous.id, ct)
+        try:
+            version = self._api.file_checkin(previous.id, step_path, description, ct,
+                                             derivative_source_file_id=source_id).effective_new_version
+        except CascadiaApiError:
+            if not previous.is_checked_out:  # don't leave our lock behind on a file nobody opens
+                try:
+                    self._api.file_unlock(previous.id, ct)
+                except CascadiaApiError as ex:
+                    self._logger.warning(f"STEP unlock: {ex}")
+            raise
+        return version.id if version else None
+
+    def send_structure(self, file_id: str, snapshot: Dict[str, Any], ct: CancellationToken = NONE) -> bool:
+        """Store the CAD structure on a native file version. Best-effort: the
+        file and the BOM stand without it, and servers before 0.7 lack the route."""
+        try:
+            self._api.put_file_structure(file_id, snapshot, ct)
+            return True
+        except CascadiaApiError as ex:
+            self._logger.warning(f"CAD structure not stored (non-fatal): {ex.code} {ex.message}")
+            return False
+
+    def push_structure(self, item: CascadiaItem, link: DocumentLink, local_path: str, snapshot: Dict[str, Any],
+                       ct: CancellationToken = NONE) -> bool:
+        """Outside a check-in: store the structure on the vault version the
+        local file was last synced with - and only if that is still current."""
+        entry = self._files.get_entry(local_path)
+        design_id = item.design_id or link.design_id or ""
+        context = self.ensure_design_context(design_id, ct) if design_id else DesignContext()
+        files = self.list_item_files(item.id, link.branch_id, context.main_branch_id, ct)
+        native = pick_native_file(files, os.path.basename(local_path))
+        if entry is None or native is None or not native.file_hash \
+                or native.file_hash.lower() != (entry.server_hash or "").lower():
+            self._logger.info("CAD structure not sent: the vault holds a different version of this file")
+            return False
+        return self.send_structure(native.id, snapshot, ct)
 
     def _guard_upload_size(self, path: str) -> None:
         max_mb = self._config.config.max_upload_size_mb
