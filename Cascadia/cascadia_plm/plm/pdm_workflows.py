@@ -644,6 +644,61 @@ class PdmWorkflows:
             raise
         return version.id if version else None
 
+    def upload_new_part(self, item: CascadiaItem, branch_id: Optional[str], local_path: str, upload_file: bool,
+                        step_path: Optional[str], thumbnail_path: Optional[str], structure: Optional[Dict[str, Any]],
+                        mesh_quality: str, progress: ProgressFn = None,
+                        ct: CancellationToken = NONE) -> Tuple[Optional[str], Optional[str]]:
+        """Give a just-created item its files: (convert job id, warning).
+
+        Creating on a branch reserves nothing, and the server takes files there
+        only from whoever has the item checked out: hold it for the uploads.
+        Released with a check-in - a cancel may withdraw the item's changes."""
+        if not branch_id or not (upload_file or step_path):
+            return self._upload_new_part(item, branch_id, local_path, upload_file, step_path, thumbnail_path,
+                                         structure, mesh_quality, progress, ct)
+        report(progress, "Reserving item…")
+        held = self._api.checkout_item(item.id, branch_id, ct).branch_item
+        item.id = (held.current_item_id if held else None) or item.id
+        try:
+            return self._upload_new_part(item, branch_id, local_path, upload_file, step_path, thumbnail_path,
+                                         structure, mesh_quality, progress, ct)
+        finally:
+            try:
+                self._api.checkin_item(item.id, branch_id)  # also after a cancel: no token
+            except CascadiaApiError as ex:
+                self._logger.warning(f"Could not release {item.item_number}: {ex}")
+
+    def _upload_new_part(self, item: CascadiaItem, branch_id: Optional[str], local_path: str, upload_file: bool,
+                         step_path: Optional[str], thumbnail_path: Optional[str],
+                         structure: Optional[Dict[str, Any]], mesh_quality: str, progress: ProgressFn,
+                         ct: CancellationToken) -> Tuple[Optional[str], Optional[str]]:
+        native_file_id = None
+        if upload_file:
+            report(progress, "Uploading FreeCAD file…")
+            specs = [UploadSpec(local_path, "Native FreeCAD file")]
+            if thumbnail_path:
+                specs.append(UploadSpec(thumbnail_path, is_thumbnail=True))
+            uploaded = self._api.upload_files(item.id, branch_id, specs, ct)
+            native_file_id = next((f.id for f in uploaded.files if is_native_file(f.display_name)), None)
+            if structure and native_file_id:
+                self.send_structure(native_file_id, structure, ct)
+        # The web-viewer derivative is best-effort, exactly as in Check In:
+        # the item and its native file already exist server-side, so a
+        # failure here (e.g. the conversion queue being down) must not
+        # abort the command and leave the document unlinked.
+        if step_path:
+            try:
+                report(progress, "Uploading STEP for the web viewer…")
+                step_upload = self._api.upload_files(
+                    item.id, branch_id, [UploadSpec(step_path, "STEP derivative (auto-exported)",
+                                                    derivative_source_file_id=native_file_id)], ct)
+                if step_upload.files:
+                    return self._api.convert_file(step_upload.files[0].id, mesh_quality, ct).job_id, None
+            except CascadiaApiError as ex:
+                self._logger.warning(f"STEP upload/convert failed (non-fatal): {ex.code} {ex.message}")
+                return None, f"3D viewer conversion could not be queued ({ex.message}) — the item and file are saved."
+        return None, None
+
     def send_structure(self, file_id: str, snapshot: Dict[str, Any], ct: CancellationToken = NONE) -> bool:
         """Store the CAD structure on a native file version. Best-effort: the
         file and the BOM stand without it, and servers before 0.7 lack the route."""

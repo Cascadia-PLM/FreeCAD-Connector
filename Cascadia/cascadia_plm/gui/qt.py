@@ -5,8 +5,9 @@ built with (PySide6 on FreeCAD 1.x). Importing through it keeps us portable.
 """
 from __future__ import annotations
 
+import contextlib
 import webbrowser
-from typing import Optional
+from typing import Iterator, Optional
 
 from PySide import QtCore, QtGui, QtWidgets  # noqa: F401  (re-exported)
 
@@ -69,6 +70,15 @@ def ask_yes_no_cancel(message: str, parent: Optional[QtWidgets.QWidget] = None, 
     if r == QtWidgets.QMessageBox.No:
         return "no"
     return "cancel"
+
+
+@contextlib.contextmanager
+def wait_cursor() -> Iterator[None]:
+    QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        yield
+    finally:
+        QtWidgets.QApplication.restoreOverrideCursor()
 
 
 def open_url(url: str) -> None:

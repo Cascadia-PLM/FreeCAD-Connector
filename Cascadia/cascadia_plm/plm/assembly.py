@@ -59,6 +59,10 @@ class AssemblyTree:
     components: List[CadComponent] = field(default_factory=list)
 
     @property
+    def file_name(self) -> str:
+        return os.path.basename(self.file_path)
+
+    @property
     def broken(self) -> List[CadComponent]:
         """Unloadable links that would make this assembly's own counts wrong.
         One inside a sub-assembly does not: that BOM belongs to the
@@ -78,6 +82,14 @@ def _collect(components: List[CadComponent], kind: str) -> List[CadComponent]:
         if c.kind == LOCAL:
             out.extend(_collect(c.children, kind))
     return out
+
+
+def set_link(components: List[CadComponent], key: str, link: DocumentLink) -> None:
+    """Record the item a component got after the tree was read, wherever it is used."""
+    for c in components:
+        if c.kind == EXTERNAL and c.key == key:
+            c.link = link
+        set_link(c.children, key, link)
 
 
 def flatten_components(components: List[CadComponent]) -> List[CadComponent]:

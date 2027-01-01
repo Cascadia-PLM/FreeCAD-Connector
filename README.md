@@ -26,15 +26,24 @@ rendered as a permanent label in the FreeCAD **status bar**:
 Cascadia: TDJ-25 · ECO-000521 · TDJ-25-P-10003-TUBE (in work) · Draft · checked out by me
 ```
 
-**Push** compares the open assembly with its item's BOM and shows every
-difference before writing anything. You choose what goes through:
+**Push** compares the open assembly, and every sub-assembly below it, with
+their items' BOMs and shows every difference before writing anything. You
+choose what goes through:
 
 - Components are matched by the Cascadia item their own document is linked to.
-  Components without an item are listed and left out; use New Part or Link first.
+  Components without an item are listed and left out, unless you tick **Create
+  item**: Push then creates the item, uploads its file, links it and adds the BOM
+  line. You pick the part type per component, and one place for all new items:
+  the assembly's own design and branch, or the main of another design that is
+  not under change control (a parts library, say).
 - BOM lines that CAD does not know about (glue, labels) stay unless you tick them.
-- A sub-assembly is one line. Push its own BOM from its own document.
+- A sub-assembly is one line on its parent's BOM, and gets its own section for
+  its own BOM. That BOM is written where the sub-assembly's document is linked,
+  so check it out first if it is under change control. Push never checks
+  anything out for you; it says which sub-assemblies it had to skip.
 - Parts modelled inside the assembly file have no item, so they are not on the BOM.
 - If a linked file cannot be loaded, Push stops: the counts would be wrong.
+  When the file is missing inside a sub-assembly, only that one is skipped.
 
 The assembly's own structure is also stored with its file version (server 0.7
 or later), on Check In, New Part and Push. The web app shows it on the part's
