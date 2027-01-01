@@ -53,6 +53,49 @@ Cascadia: TDJ-25 · ECO-000521 · TDJ-25-P-10003-TUBE (in work) · Draft · chec
   `ShapeMaterial`) ↔ Cascadia fields via an editable mapping. Revision/State
   only ever flow PLM → FreeCAD.
 
+## Connector (for the Cascadia CAD Bridge)
+
+FreeCAD also answers on a local RPC endpoint, so that the **Cascadia CAD
+Bridge** (a separate process on the same machine) can drive it: list the open
+documents, open / save / reload / close them, read and write the PLM link in
+`doc.Meta`, and export a STEP file and a PNG thumbnail. It starts with FreeCAD's
+GUI, whichever workbench is active; the workbench's own commands work exactly
+as before, with or without it.
+
+- **Discovery file**: `%APPDATA%\Cascadia\FreeCAD\connector.json`, written once
+  the connector answers and removed when FreeCAD quits:
+  `{"protocol": 1, "port": 27930, "token": "<64 hex chars>", "pid": …,
+  "version": …, "freecadVersion": …, "startedAt": …}`. The port is the first
+  free one in 27930–27945 and the token is new on every launch. With two
+  FreeCADs running, the one started last is the one the bridge finds; when it
+  closes, the other publishes itself again within a few seconds.
+- **Protocol**: one endpoint, `POST http://127.0.0.1:<port>/rpc`, with
+  `Authorization: Bearer <token>` and a JSON body `{"id", "method", "params"}`.
+  The answer is `{"id", "ok": true, "result"}` or
+  `{"id", "ok": false, "error": {"code", "message"}}`. Methods: `app.info`,
+  `documents.list`, `document.open` / `activate` / `save` / `saveAs` /
+  `reload` / `close`, `document.getLink` / `setLink` / `clearLink`,
+  `document.exportStep` / `exportThumbnail`. A call runs on FreeCAD's GUI
+  thread once FreeCAD is idle: while a dialog or a menu is open, or FreeCAD is
+  busy loading or recomputing, it waits. If that outlasts its deadline (two
+  minutes, or the request's `timeoutMs`) it is cancelled and answered `busy` —
+  nothing ran, and `error.waitingOn` says what FreeCAD was doing. `timeout`
+  means something else: the call started and is still running.
+- **Switches** (environment): `CASCADIA_FREECAD_CONNECTOR=0` (or `off` /
+  `false`) keeps it off; `CASCADIA_FREECAD_CONNECTOR_PORT=<port>` forces one
+  port — if that port is taken the connector logs it and stays off.
+- **Security**: the socket is bound to `127.0.0.1` only, and every request must
+  carry the per-launch token from the discovery file, which sits in the user's
+  own profile (mode 0600 where the OS has file modes). Whatever looks like a
+  browser — an `Origin` header, or a `Host` other than `127.0.0.1:<port>` /
+  `localhost:<port>` — is refused before the token is even looked at, and no
+  CORS header is ever sent, so no web page can drive FreeCAD.
+- **Code**: `Cascadia/cascadia_plm/connector/` — `server.py` (the transport,
+  pure stdlib), `methods.py` (what each method does in FreeCAD), `pump.py`
+  (runs the calls on the GUI thread), `autostart.py` (start with the GUI, stop
+  at exit). `python tools/connector_probe.py info | call | smoke` talks to a
+  running FreeCAD through it.
+
 ## Install (dev)
 
 ```powershell
@@ -86,11 +129,13 @@ Cascadia/                          the FreeCAD Mod folder (junction target)
    │  └─ multipart.py, logger.py, cancellation.py
    ├─ freecad_bridge/              FreeCAD-aware, no GUI: doc.Meta link, metadata/mass/material, STEP/PNG export, open/save/reload/import
    ├─ gui/                         PySide dialogs (Connect, Settings, Search, Link, New Part, ECO guide, Check In, Sync Properties, Status, …)
+   ├─ connector/                   local RPC endpoint for the Cascadia CAD Bridge: server (pure), methods, pump (Qt), autostart
    ├─ controller.py                PlmController: every command (port of PlmController.cs)
    ├─ commands.py                  Gui.Command wrappers + enable rules
    └─ workbench.py                 workbench, document observer, status-bar label
 tests/                             pytest: pure layer (http.server stub, fake API) + bridge script driven inside FreeCADCmd
 tools/api_harness.py               headless exerciser: auth | smoke | roundtrip | ecoflow
+tools/connector_probe.py           talks to a running FreeCAD through the connector: info | call | smoke
 server-patches/                    .fcstd upload allowlist patch for cascadia-private
 ```
 

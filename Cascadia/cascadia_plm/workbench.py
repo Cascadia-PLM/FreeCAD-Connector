@@ -20,6 +20,12 @@ _observer = None
 _status_label = None
 _logger: Optional[Logger] = None
 
+# Set by the connector (connector/autostart.py) while it closes or reloads a
+# document for the CAD Bridge. FreeCAD announces both as "document deleted";
+# the check-in prompt that normally follows would be a modal dialog in the
+# middle of the bridge's call, about a decision the bridge has already made.
+suppress_close_prompt = False
+
 
 def get_controller():
     global _controller, _logger
@@ -57,6 +63,8 @@ class _DocObserver:
         self._c.on_document_saved(doc, file_name)
 
     def slotDeletedDocument(self, doc) -> None:  # noqa: N802
+        if suppress_close_prompt:
+            return
         self._c.on_document_closing(doc)
 
 
