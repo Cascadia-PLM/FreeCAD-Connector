@@ -95,6 +95,17 @@ step = export.export_step(doc2, log, tmp)
 assert step and os.path.getsize(step) > 100, step
 assert export.export_png(doc2, log, tmp) is None  # headless: no view
 
+# a PartDesign body or an assembly brings an Origin; none of it is geometry to export
+body_doc = App.newDocument("bodydoc")
+body = body_doc.addObject("PartDesign::Body", "Body")
+block = body.newObject("PartDesign::AdditiveBox", "Block")
+body_doc.addObject("Assembly::AssemblyObject", "Assembly")
+body_doc.recompute()
+assert any(o.TypeId == "App::Point" for o in body_doc.Objects)
+tops = [o.Name for o in documents.top_level_shape_objects(body_doc)]
+assert "Body" in tops and set(tops) <= {"Body", "Assembly"}, tops
+App.closeDocument("bodydoc")
+
 # import a STEP into a new document
 imported = documents.import_file(step)
 assert imported is not None and imported is not doc2

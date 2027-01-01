@@ -103,6 +103,11 @@ protocol, same server facts. The Fusion 360 plugin is NOT a reference (untested
   version; each check-in starts a version without one. A derived upload names
   its source with `<key>_derivativeSourceFileId`. Contract:
   `docs/connectors/cad-structure-snapshots.md` in Cascadia-App.
+- An upload always starts a new file at v1, even under a name the item already
+  has. Check In therefore checks the exported STEP in as the next version of the
+  last one (`pick_step_to_version`), and never over a STEP a person uploaded.
+  The converter still adds a new GLB and STL per conversion and leaves the old
+  ones marked latest (seen live on 0.7.0); only the server can retire those.
 - `PUT /items/{id}?branchId=` (the versioned commit) additionally requires
   **program membership** for the design's program (`ProgramService.canUserAccess`)
   — even Administrators get 403 `PERMISSION_DENIED` on designs in programs they

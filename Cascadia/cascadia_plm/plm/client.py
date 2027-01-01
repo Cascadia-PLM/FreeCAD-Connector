@@ -440,7 +440,8 @@ class CascadiaApiClient:
         self._post(f"/api/v1/files/{_q(file_id)}/checkout", None, ct)
 
     def file_checkin(self, file_id: str, file_path: str, description: Optional[str] = None,
-                     ct: CancellationToken = NONE) -> FileCheckinResponse:
+                     ct: CancellationToken = NONE,
+                     derivative_source_file_id: Optional[str] = None) -> FileCheckinResponse:
         """Check in WITH bytes -> new version (new fileId!)."""
         with open(file_path, "rb") as f:
             content = f.read()
@@ -449,6 +450,8 @@ class CascadiaApiClient:
         ]
         if description:
             fields.append(("description", description))
+        if derivative_source_file_id:
+            fields.append(("derivativeSourceFileId", derivative_source_file_id))
         body, content_type = multipart.build_multipart(fields)
         data = self._send("POST", f"/api/v1/files/{_q(file_id)}/checkin", None, ct,
                           raw_body=body, content_type=content_type, timeout=TRANSFER_TIMEOUT)
